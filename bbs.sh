@@ -4,7 +4,7 @@
 #   bash bbs.sh            start listening (creates any missing files first)
 #   bash bbs.sh session    internal: ncat runs this once per caller
 #
-# Needs: ncat (nmap), awk, curl, jq.   Optional: Ollama, for the sysop bot.
+# Needs: ncat (nmap), awk, curl, jq.   Optional: Ollama (sysop bot), w3m (web browser).
 
 export LC_ALL=C
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +74,7 @@ load_config() {
   : "${OLLAMA_URL:=http://localhost:11434}" "${COOLDOWN_MIN:=15}" "${COOLDOWN_MAX:=45}"
   : "${IDLE_TIMEOUT:=900}" "${BASIC_MAX_STEPS:=2000000}" "${BASIC_MAX_OUTPUT:=200000}"
   : "${FILES_ENABLED:=1}" "${UPLOADS_DIR:=uploads}" "${MAX_UPLOAD_KB:=512}"
-  : "${WEB_ENABLED:=1}" "${WEB_HOME:=https://wiby.me/}" "${WEB_TIMEOUT:=120}"
+  : "${WEB_ENABLED:=1}" "${WEB_HOME:=https://wiby.me/}" "${WEB_TIMEOUT:=30}"
   BOT_LC=$(lower "$BOT_USER")
   case "$UPLOADS_DIR" in
     /*) UPL=$UPLOADS_DIR ;;
@@ -83,7 +83,7 @@ load_config() {
 }
 
 init_files() {
-  mkdir -p "$DIR/doors" "$DIR/boards" "$DIR/inbox" "$DIR/cooldown" "$DIR/logs"
+  mkdir -p "$DIR/doors" "$DIR/boards" "$DIR/inbox" "$DIR/cooldown" "$DIR/logs" "$DIR/web"
 
   seed "$DIR/config.env" <<'EOF'
 # BBS settings. Read fresh for every caller, so edits apply immediately.
@@ -100,6 +100,9 @@ BASIC_MAX_OUTPUT=200000       # sandbox: bytes of output allowed per run
 FILES_ENABLED=1               # 0 turns file sharing off completely
 UPLOADS_DIR="uploads"         # relative to the BBS folder, or an absolute path
 MAX_UPLOAD_KB=512             # largest file a user may share, in kilobytes
+WEB_ENABLED=1                 # 0 turns the web browser off completely
+WEB_HOME="https://wiby.me/"   # default homepage for everyone
+WEB_TIMEOUT=30                # seconds before a page fetch is abandoned
 EOF
 
   seed "$DIR/login-screen.txt" <<'EOF'
@@ -126,7 +129,6 @@ EOF
   seed "$DIR/ops.txt" <<'EOF'
 # Sysops: one lowercase username per line. Lines starting with # are ignored.
 # The first account ever registered is added here automatically.
-nodemixaholic
 EOF
 
   seed "$DIR/users.db" </dev/null          # username|salt|hash|date
@@ -457,10 +459,19 @@ get_file() {  # path: send the file as base64 so the caller can copy it down
   pause
 }
 
-view_file() {  # path: show a text file, with control bytes removed
-  local p=$1
-  cat "$p" | tr -cd '\11\12\40-\176'
-  echo " "
+view_file() {  # path: show a text file a page at a time, with control bytes removed
+  local p=$1 n=0 l
+  exec 3< <(tr -cd '\11\12\40-\176' < "$p")   # file on fd 3, so ask still reads the caller
+  while IFS= read -r l <&3; do
+    printf '%s\r\n' "$l"
+    n=$((n + 1))
+    if [ $((n % 20)) -eq 0 ]; then
+      ask "-- more -- [ENTER] continue, Q to stop: "
+      case "$(lower "$REPLY_LINE")" in q) break ;; esac
+    fi
+  done
+  exec 3<&-
+  say ""
   pause
 }
 
@@ -648,6 +659,45 @@ web_browse() {
   trap - EXIT
 }
 
+web_menu() {
+  local line first arg cmd home
+  while :; do
+    home=$(user_home)
+    clear_screen
+    say "== WEB BROWSER (w3m) =="
+    say " Home: $home"
+    say ""
+    say " [G address] open a page     [H] open your home page"
+    say " [S address] set your home   [S] reset home to the BBS default"
+    say " [B] back"
+    ask "> "
+    line=$REPLY_LINE
+    first=${line%% *}
+    arg=${line#"$first"}; arg=${arg# }
+    cmd=$(lower "$first")
+    case "$cmd" in
+      g)
+        if [ -z "$arg" ]; then say "Usage: G address"; pause
+        else web_browse "$(normalize_url "$arg")"; fi ;;
+      h)  web_browse "$home" ;;
+      s)
+        if [ -z "$arg" ]; then
+          rm -f "$DIR/web/$USER_NAME.home"
+          say "Your home page is back to the BBS default."; pause
+        else
+          arg=$(normalize_url "$arg")
+          if valid_url "$arg"; then
+            printf '%s\n' "$arg" > "$DIR/web/$USER_NAME.home"
+            say "Your home page is now $arg"; pause
+          else
+            say "That is not a valid http or https address."; pause
+          fi
+        fi ;;
+      b|'') return ;;
+    esac
+  done
+}
+
 # ============================================================ inbox, doors, BASIC
 inbox_menu() {
   local f="$DIR/inbox/$USER_NAME.txt" c
@@ -755,8 +805,8 @@ main_menu() {
     say "  ==== MAIN MENU ====================================="
     say "   [T] Topics     [D] Doors (C64 BASIC)    [B] BASIC prompt"
     say "   [I] Inbox ($(inbox_count) new)"
-    web_ok && say "   [W] Web browser (text)"
     [ "$FILES_ENABLED" = 1 ] && say "   [F] File sharing"
+    web_ok && say "   [W] Web browser (text)"
     is_op && say "   [S] Sysop menu"
     say "   [Q] Logout"
     ask "Choice: "
@@ -766,8 +816,8 @@ main_menu() {
       b) basic_prompt ;;
       i) inbox_menu ;;
       f) [ "$FILES_ENABLED" = 1 ] && files_menu ;;
-      s) is_op && sysop_menu ;;
       w) web_ok && web_menu ;;
+      s) is_op && sysop_menu ;;
       q) bye ;;
     esac
   done
