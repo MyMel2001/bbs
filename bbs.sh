@@ -73,7 +73,12 @@ load_config() {
   : "${BBS_NAME:=NodeMixaholic BBS}" "${PORT:=8444}" "${BOT_USER:=Samantha}" "${BOT_MODEL:=sparksammy/samantha-4-combo:small}"
   : "${OLLAMA_URL:=http://localhost:11434}" "${COOLDOWN_MIN:=15}" "${COOLDOWN_MAX:=45}"
   : "${IDLE_TIMEOUT:=900}" "${BASIC_MAX_STEPS:=2000000}" "${BASIC_MAX_OUTPUT:=200000}"
+  : "${FILES_ENABLED:=1}" "${UPLOADS_DIR:=uploads}" "${MAX_UPLOAD_KB:=512}"
   BOT_LC=$(lower "$BOT_USER")
+  case "$UPLOADS_DIR" in
+    /*) UPL=$UPLOADS_DIR ;;
+    *)  UPL="$DIR/$UPLOADS_DIR" ;;
+  esac
 }
 
 init_files() {
@@ -91,6 +96,9 @@ COOLDOWN_MAX=45
 IDLE_TIMEOUT=900              # disconnect after this many idle seconds
 BASIC_MAX_STEPS=2000000       # sandbox: statements allowed per run
 BASIC_MAX_OUTPUT=200000       # sandbox: bytes of output allowed per run
+FILES_ENABLED=1               # 0 turns file sharing off completely
+UPLOADS_DIR="uploads"         # relative to the BBS folder, or an absolute path
+MAX_UPLOAD_KB=512             # largest file a user may share, in kilobytes
 EOF
 
   seed "$DIR/login-screen.txt" <<'EOF'
@@ -107,6 +115,7 @@ Welcome back, {USER}!
   - Mention @{BOT} in a topic to chat with the sysop's AI bot.
   - You may post once every 15-45 seconds. Be kind.
   - Doors (C64 BASIC programs) live in doors/. The BASIC prompt is a safe sandbox.
+  - File sharing is in the [F] menu. Type QUIT at the BASIC prompt to come back.
 EOF
 
   seed "$DIR/goodbye.txt" <<'EOF'
@@ -120,6 +129,7 @@ nodemixaholic
 EOF
 
   seed "$DIR/users.db" </dev/null          # username|salt|hash|date
+  seed "$DIR/files.db" </dev/null          # filename|uploader|date|bytes
 
   seed "$DIR/topics.txt" <<'EOF'
 # Topics: slug|Title|Description   (edit freely; lines starting with # are ignored)
@@ -176,7 +186,7 @@ inbox_count() {
 do_login() {
   local u pw rec salt want
   ask "Username: "; u=$(lower "$REPLY_LINE")
-  ask_secret "Password: "; pw=$REPLY_LINE
+  ask_secret "Password: "; pw=$(lower "$REPLY_LINE")
   rec=$(awk -F'|' -v u="$u" '$1 == u {print $2 "|" $3; exit}' "$DIR/users.db")
   if [ -n "$rec" ]; then
     salt=${rec%%|*}; want=${rec#*|}
@@ -195,9 +205,10 @@ do_register() {
   fi
   if [ "$u" = "$BOT_LC" ]; then say "That name belongs to the sysop bot."; return 1; fi
   if user_exists "$u"; then say "That name is taken."; return 1; fi
-  ask_secret "Password (4+ characters): "; p1=$REPLY_LINE
+
+  ask_secret "Password (4+ characters, case doesn't matter): "; p1=$(lower "$REPLY_LINE")
   if [ "${#p1}" -lt 4 ]; then say "Too short."; return 1; fi
-  ask_secret "Type it again: "; p2=$REPLY_LINE
+  ask_secret "Type it again: "; p2=$(lower "$REPLY_LINE")
   if [ "$p1" != "$p2" ]; then say "Passwords did not match."; return 1; fi
 
   salt=$(random_hex)
@@ -367,6 +378,125 @@ Your reply:"
   log_event "BOT replied in $slug to $asker"
 }
 
+# ============================================================ file sharing
+uploader_of() {  # filename -> who shared it
+  local u
+  u=$(awk -F'|' -v n="$1" '$1 == n {print $2; exit}' "$DIR/files.db")
+  echo "${u:-unknown}"
+}
+
+# Fills the global FILES_ARR and prints a numbered list of shared files.
+files_list() {
+  local f
+  FILES_ARR=()
+  for f in "$UPL"/*; do
+    [ -f "$f" ] || continue
+    FILES_ARR+=("$f")
+    say "  $(printf '%2d' "${#FILES_ARR[@]}")) $(printf '%-24s' "$(basename "$f")") $(wc -c < "$f" | tr -d ' ') bytes  by $(uploader_of "$(basename "$f")")"
+  done
+  [ "${#FILES_ARR[@]}" -eq 0 ] && say "  (no files shared yet)"
+}
+
+# file_at <number> -> prints the path of that numbered file, or fails
+file_at() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  [ "$1" -ge 1 ] && [ "$1" -le "${#FILES_ARR[@]}" ] || return 1
+  printf '%s' "${FILES_ARR[$(( $1 - 1 ))]}"
+}
+
+# Paste a file as base64 text, then decode it into the uploads folder.
+upload_file() {
+  local name tmp out limit
+  ask "File name (letters, digits, . _ -; 64 max): "; name=$REPLY_LINE
+  if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$name" == *..* ]]; then
+    say "That file name is not allowed."; pause; return
+  fi
+  if [ -e "$UPL/$name" ]; then say "A file with that name already exists."; pause; return; fi
+
+  say "Paste the file as base64 text, a few lines at a time."
+  say "On your computer, make the text with:  base64 < yourfile"
+  say "When you are finished, type a single dot on a line by itself."
+  tmp=$(mktemp "$DIR/.upl.XXXXXX")
+  limit=$(( MAX_UPLOAD_KB * 1400 ))       # base64 is about 4/3 the size of the file
+  while :; do
+    readline || { rm -f "$tmp"; exit 0; }
+    [ "$REPLY_LINE" = "." ] && break
+    printf '%s' "$REPLY_LINE" >> "$tmp"
+    if [ "$(wc -c < "$tmp" | tr -d ' ')" -gt "$limit" ]; then
+      say "Too large. The limit is $MAX_UPLOAD_KB KB."
+      rm -f "$tmp"; pause; return
+    fi
+  done
+
+  out=$(mktemp "$DIR/.dec.XXXXXX")
+  if base64 -d < "$tmp" > "$out" 2>/dev/null || base64 -D < "$tmp" > "$out" 2>/dev/null; then
+    if [ ! -s "$out" ]; then
+      say "Nothing was received."
+    elif [ -e "$UPL/$name" ]; then
+      say "Someone just uploaded a file with that name."
+    else
+      mv "$out" "$UPL/$name"
+      printf '%s|%s|%s|%s\n' "$name" "$USER_NAME" "$(date '+%Y-%m-%d')" "$(wc -c < "$UPL/$name" | tr -d ' ')" >> "$DIR/files.db"
+      log_event "UPLOAD $name by $USER_NAME"
+      say "Shared as $name. Thanks!"
+    fi
+  else
+    say "That was not valid base64. Nothing was saved."
+  fi
+  rm -f "$tmp" "$out"
+  pause
+}
+
+get_file() {  # path: send the file as base64 so the caller can copy it down
+  local p=$1
+  say "--- BEGIN $(basename "$p") (base64) ---"
+  base64 < "$p" | while IFS= read -r l; do printf '%s\r\n' "$l"; done
+  say "--- END ---"
+  say "Copy the lines between BEGIN and END, then run: base64 -d  (macOS: base64 -D)"
+  pause
+}
+
+view_file() {  # path: show a text file a page at a time, with control bytes removed
+  local p=$1 n=0 l
+  exec 3< <(tr -cd '\11\12\40-\176' < "$p")   # file on fd 3, so ask still reads the caller
+  while IFS= read -r l <&3; do
+    printf '%s\r\n' "$l"
+    n=$((n + 1))
+    if [ $((n % 20)) -eq 0 ]; then
+      ask "-- more -- [ENTER] continue, Q to stop: "
+      case "$(lower "$REPLY_LINE")" in q) break ;; esac
+    fi
+  done
+  exec 3<&-
+  say ""
+  pause
+}
+
+files_menu() {
+  local c cmd arg p
+  mkdir -p "$UPL"
+  while :; do
+    clear_screen
+    say "== FILE SHARING ($UPLOADS_DIR) =="
+    files_list
+    say ""
+    say " [U] upload     [G n] get file     [V n] view text file     [B] back"
+    is_op && say " [X n] delete file (sysop)"
+    ask "> "
+    c=$(lower "$REPLY_LINE")
+    read -r cmd arg <<<"$c"
+    case "$cmd" in
+      u)     upload_file ;;
+      g)     p=$(file_at "$arg") && get_file "$p" ;;
+      v)     p=$(file_at "$arg") && view_file "$p" ;;
+      x)     if is_op; then
+               p=$(file_at "$arg") && rm -f -- "$p" && log_event "FILEDEL $(basename "$p") by $USER_NAME"
+             fi ;;
+      b|'')  return ;;
+    esac
+  done
+}
+
 # ============================================================ inbox, doors, BASIC
 inbox_menu() {
   local f="$DIR/inbox/$USER_NAME.txt" c
@@ -393,8 +523,25 @@ door_title() { head -n 3 "$1" | grep -i -m1 'rem' | sed 's/^[0-9 ]*[Rr][Ee][Mm] 
 # run_basic <file|""> <door|prompt>
 run_basic() {
   awk -v MODE="$2" -v PROGFILE="$1" -v MAXSTEPS="$BASIC_MAX_STEPS" -v MAXOUT="$BASIC_MAX_OUTPUT" \
-      -f "$DIR/basic.awk"
+      -f "$DIR/basic.awk" 2>>"$DIR/logs/basic.err"
   printf '\r\n'
+}
+
+# The BASIC prompt. A filter reads the caller's lines and stops feeding the
+# interpreter at QUIT, EXIT or BACK. The interpreter keeps its program and
+# variables until then, and the caller returns to the main menu.
+basic_prompt() {
+  say "Type QUIT (or EXIT or BACK) to return to the main menu."
+  (
+    while readline; do
+      case "$(lower "$REPLY_LINE")" in
+        quit|exit|back) break ;;
+      esac
+      printf '%s\n' "$REPLY_LINE"
+    done
+  ) | run_basic "" prompt
+  say ""
+  say "Leaving the BASIC prompt."
 }
 
 doors_menu() {
@@ -457,14 +604,16 @@ main_menu() {
     say "  ==== MAIN MENU ====================================="
     say "   [T] Topics     [D] Doors (C64 BASIC)    [B] BASIC prompt"
     say "   [I] Inbox ($(inbox_count) new)"
+    [ "$FILES_ENABLED" = 1 ] && say "   [F] File sharing"
     is_op && say "   [S] Sysop menu"
     say "   [Q] Logout"
     ask "Choice: "
     case "$(lower "$REPLY_LINE")" in
       t) topics_menu ;;
       d) doors_menu ;;
-      b) run_basic "" prompt ;;
+      b) basic_prompt ;;
       i) inbox_menu ;;
+      f) [ "$FILES_ENABLED" = 1 ] && files_menu ;;
       s) is_op && sysop_menu ;;
       q) bye ;;
     esac
@@ -497,8 +646,10 @@ start_server() {
   init_files
   load_config
   [ -f "$DIR/basic.awk" ] || { echo "basic.awk must sit next to bbs.sh" >&2; exit 1; }
+  [ "$FILES_ENABLED" = 1 ] && mkdir -p "$UPL"
   echo "'$BBS_NAME' listening on port $PORT   (Ctrl-C to stop)"
   echo "Sysop bot: $BOT_USER, model $BOT_MODEL via $OLLAMA_URL"
+  [ "$FILES_ENABLED" = 1 ] && echo "File sharing: $UPL (max $MAX_UPLOAD_KB KB)" || echo "File sharing: off"
   exec ncat -lk -p "$PORT" --max-conns 64 --sh-exec "\"$BASH\" \"$DIR/bbs.sh\" session"
 }
 
