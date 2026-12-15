@@ -692,6 +692,7 @@ main_menu() {
     say "  ==== MAIN MENU ====================================="
     say "   [T] Topics     [D] Doors (C64 BASIC)    [B] BASIC prompt"
     say "   [I] Inbox ($(inbox_count) new)"
+    web_ok && say "   [W] Web browser (text)"
     [ "$FILES_ENABLED" = 1 ] && say "   [F] File sharing"
     is_op && say "   [S] Sysop menu"
     say "   [Q] Logout"
@@ -703,6 +704,7 @@ main_menu() {
       i) inbox_menu ;;
       f) [ "$FILES_ENABLED" = 1 ] && files_menu ;;
       s) is_op && sysop_menu ;;
+      w) web_ok && web_menu ;;
       q) bye ;;
     esac
   done
@@ -738,6 +740,10 @@ start_server() {
   echo "'$BBS_NAME' listening on port $PORT   (Ctrl-C to stop)"
   echo "Sysop bot: $BOT_USER, model $BOT_MODEL via $OLLAMA_URL"
   [ "$FILES_ENABLED" = 1 ] && echo "File sharing: $UPL (max $MAX_UPLOAD_KB KB)" || echo "File sharing: off"
+  if [ "$WEB_ENABLED" = 1 ] && ! command -v w3m >/dev/null 2>&1; then
+    echo "Web browser is enabled but w3m is not installed. Web menu hidden." >&2
+  fi
+  echo "Web browser: $([ "$WEB_ENABLED" = 1 ] && echo "on, home $WEB_HOME" || echo off)"
   exec ncat -lk -p "$PORT" --max-conns 64 --sh-exec "\"$BASH\" \"$DIR/bbs.sh\" session"
 }
 
