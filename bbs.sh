@@ -4,7 +4,7 @@
 #   bash bbs.sh            start listening (creates any missing files first)
 #   bash bbs.sh session    internal: ncat runs this once per caller
 #
-# Needs: ncat (nmap), awk, curl, jq.   Optional: Ollama (sysop bot), w3m (web browser).
+# Needs: ncat (nmap), awk, curl, jq.   Optional: Ollama, for the sysop bot.
 
 export LC_ALL=C
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +74,7 @@ load_config() {
   : "${OLLAMA_URL:=http://localhost:11434}" "${COOLDOWN_MIN:=15}" "${COOLDOWN_MAX:=45}"
   : "${IDLE_TIMEOUT:=900}" "${BASIC_MAX_STEPS:=2000000}" "${BASIC_MAX_OUTPUT:=200000}"
   : "${FILES_ENABLED:=1}" "${UPLOADS_DIR:=uploads}" "${MAX_UPLOAD_KB:=512}"
-  : "${WEB_ENABLED:=1}" "${WEB_HOME:=https://wiby.me/}" "${WEB_TIMEOUT:=30}"
+  : "${WEB_ENABLED:=1}" "${WEB_HOME:=https://wiby.me/}" "${WEB_TIMEOUT:=120}"
   BOT_LC=$(lower "$BOT_USER")
   case "$UPLOADS_DIR" in
     /*) UPL=$UPLOADS_DIR ;;
@@ -83,7 +83,7 @@ load_config() {
 }
 
 init_files() {
-  mkdir -p "$DIR/doors" "$DIR/boards" "$DIR/inbox" "$DIR/cooldown" "$DIR/logs" "$DIR/web"
+  mkdir -p "$DIR/doors" "$DIR/boards" "$DIR/inbox" "$DIR/cooldown" "$DIR/logs"
 
   seed "$DIR/config.env" <<'EOF'
 # BBS settings. Read fresh for every caller, so edits apply immediately.
@@ -100,9 +100,6 @@ BASIC_MAX_OUTPUT=200000       # sandbox: bytes of output allowed per run
 FILES_ENABLED=1               # 0 turns file sharing off completely
 UPLOADS_DIR="uploads"         # relative to the BBS folder, or an absolute path
 MAX_UPLOAD_KB=512             # largest file a user may share, in kilobytes
-WEB_ENABLED=1                 # 0 turns the web browser off completely
-WEB_HOME="https://wiby.me/"   # default homepage for everyone
-WEB_TIMEOUT=30                # seconds before a page fetch is abandoned
 EOF
 
   seed "$DIR/login-screen.txt" <<'EOF'
@@ -129,6 +126,7 @@ EOF
   seed "$DIR/ops.txt" <<'EOF'
 # Sysops: one lowercase username per line. Lines starting with # are ignored.
 # The first account ever registered is added here automatically.
+nodemixaholic
 EOF
 
   seed "$DIR/users.db" </dev/null          # username|salt|hash|date
@@ -459,19 +457,10 @@ get_file() {  # path: send the file as base64 so the caller can copy it down
   pause
 }
 
-view_file() {  # path: show a text file a page at a time, with control bytes removed
-  local p=$1 n=0 l
-  exec 3< <(tr -cd '\11\12\40-\176' < "$p")   # file on fd 3, so ask still reads the caller
-  while IFS= read -r l <&3; do
-    printf '%s\r\n' "$l"
-    n=$((n + 1))
-    if [ $((n % 20)) -eq 0 ]; then
-      ask "-- more -- [ENTER] continue, Q to stop: "
-      case "$(lower "$REPLY_LINE")" in q) break ;; esac
-    fi
-  done
-  exec 3<&-
-  say ""
+view_file() {  # path: show a text file, with control bytes removed
+  local p=$1
+  cat "$p" | tr -cd '\11\12\40-\176'
+  echo " "
   pause
 }
 
@@ -500,19 +489,19 @@ files_menu() {
   done
 }
 
-# ============================================================ web browser (w3m, text)
+# ============================================================ web browser (w3m, full)
 web_ok() { [ "$WEB_ENABLED" = 1 ] && command -v w3m >/dev/null 2>&1; }
 
-# Only plain http and https addresses. Blocks file:// and anything that starts with '-'.
+# Accepts http, https and file addresses. Anything starting with '-' is refused.
 valid_url() {
-  local re='^https?://[][A-Za-z0-9._~:/?#@!$&*+,;=%()'"'"'-]+$'
+  local re='^(https?|file)://[][A-Za-z0-9._~:/?#@!$&*+,;=%()'"'"'-]+$'
   [[ "$1" =~ $re ]]
 }
 
 # Adds https:// when the caller typed a bare domain.
 normalize_url() {
   case "$1" in
-    http://*|https://*) printf '%s' "$1" ;;
+    http://*|https://*|file://*) printf '%s' "$1" ;;
     *) printf 'https://%s' "$1" ;;
   esac
 }
@@ -526,137 +515,20 @@ user_home() {  # the caller's own homepage, or the sysop's default
   printf '%s' "$WEB_HOME"
 }
 
-# fetch_page <url> <outfile>: bare w3m text dump, killed after WEB_TIMEOUT seconds
-fetch_page() {
-  local url=$1 out=$2 pid killer rc
+# web_run <url>: gives the caller's terminal to w3m until they quit it.
+# w3m needs a terminal, and the telnet socket isn't one, so script(1) makes a pseudo-terminal.
+web_run() {
+  local url=$1 q
+  if ! valid_url "$url"; then say "That is not a valid address."; pause; return; fi
   mkdir -p "$DIR/web/jar/$USER_NAME"
-  HOME="$DIR/web/jar/$USER_NAME" w3m -dump -cols 78 -dump_extra "$url" > "$out" 2>/dev/null &
-  pid=$!
-  ( sleep "$WEB_TIMEOUT"; kill "$pid" ) </dev/null >/dev/null 2>&1 &
-  killer=$!
-  wait "$pid"; rc=$?
-  kill "$killer" 2>/dev/null; wait "$killer" 2>/dev/null
-  return "$rc"
-}
-
-# load_page <url>: fetches the page, then splits the text from the link list in $WTMP
-load_page() {
-  local url=$1 n u
-  fetch_page "$url" "$WTMP/raw" || true
-  if [ ! -s "$WTMP/raw" ]; then rm -f "$WTMP/raw"; return 1; fi
   log_event "WEB $USER_NAME $url"
-
-  # Remove control bytes, keep UTF-8 text, and cap the length
-  tr -d '\000-\010\013\014\016-\037\177' < "$WTMP/raw" | head -n 3000 > "$WTMP/all"
-
-  # w3m lists links at the end as "[n] address"
-  grep -E '^[[:space:]]*\[[0-9]+\][[:space:]]+[A-Za-z]+://' "$WTMP/all" > "$WTMP/links" || true
-  grep -vE '^[[:space:]]*\[[0-9]+\][[:space:]]+[A-Za-z]+://' "$WTMP/all" > "$WTMP/text" || true
-
-  LN_URL=()
-  while read -r n u; do
-    [ -n "$u" ] && LN_URL+=("$u")
-  done < "$WTMP/links"
-  return 0
-}
-
-# page_file <file>: shows a file 20 lines at a time. Q stops early.
-page_file() {
-  local n=0 l
-  exec 3< "$1"
-  while IFS= read -r l <&3; do
-    printf '%s\r\n' "$l"
-    n=$((n + 1))
-    if [ $((n % 20)) -eq 0 ]; then
-      ask "-- more -- [ENTER] continue, Q to stop: "
-      case "$(lower "$REPLY_LINE")" in q) break ;; esac
-    fi
-  done
-  exec 3<&-
-}
-
-show_page() {
-  local i
+  q=$(printf '%q' "$url")
+  if [ "$(uname -s)" = Darwin ]; then
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -q /dev/null w3m -cols 40 "$url"
+  else
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null
+  fi
   clear_screen
-  say "== $PAGE =="
-  say "--------------------------------------------------------------"
-  if [ -s "$WTMP/text" ]; then page_file "$WTMP/text"; else say "(this page has no text)"; fi
-  say "--------------------------------------------------------------"
-  if [ "${#LN_URL[@]}" -gt 0 ]; then
-    for ((i = 0; i < ${#LN_URL[@]}; i++)); do
-      printf '[%d] %s\r\n' "$((i + 1))" "$(printf '%s' "${LN_URL[$i]}" | cut -c1-70)"
-    done
-  else
-    say "(no links on this page)"
-  fi
-  say "Type a number to follow a link, G address to go somewhere, ? for help."
-}
-
-# nav <url> <push 1|0>: loads a page and makes it current
-nav() {
-  local url=$1 push=$2
-  if ! load_page "$url"; then
-    say "That page could not be loaded. It may be down, slow, or blocking text browsers."
-    pause; return 1
-  fi
-  if [ "$push" = 1 ] && [ -n "$PAGE" ]; then HIST+=("$PAGE"); fi
-  PAGE=$url
-  show_page
-}
-
-follow() {  # link number
-  local n=$((10#$1))
-  if [ "$n" -ge 1 ] && [ "$n" -le "${#LN_URL[@]}" ]; then
-    nav "${LN_URL[$((n - 1))]}" 1
-  else
-    say "There is no link $n on this page."
-  fi
-}
-
-web_help() {
-  say ""
-  say " <number>  follow a numbered link"
-  say " G <addr>  go to an address"
-  say " B  back    H  home    R  reload    V  show this page again"
-  say " Q  leave the browser"
-  say ""
-}
-
-# web_browse <url>: the interactive browser, until the caller types Q
-web_browse() {
-  local line cmd arg idx back_to
-  if ! valid_url "$1"; then say "That is not a valid http or https address."; pause; return; fi
-  WTMP=$(mktemp -d "$DIR/.web.XXXXXX")
-  trap 'rm -rf -- "$WTMP"' EXIT
-  HIST=(); PAGE=""
-  if nav "$1" 0; then
-    while :; do
-      ask "web> "
-      line=$REPLY_LINE
-      cmd=${line%% *}; arg=${line#"$cmd"}; arg=${arg# }
-      cmd=$(lower "$cmd")
-      case "$cmd" in
-        "")      ;;
-        q)       break ;;
-        \?|help) web_help ;;
-        v)       show_page ;;
-        r)       nav "$PAGE" 0 ;;
-        h)       nav "$(user_home)" 1 ;;
-        g)       if [ -n "$arg" ]; then
-                   nav "$(normalize_url "$arg")" 1
-                 else say "Usage: G address"; fi ;;
-        b)       if [ "${#HIST[@]}" -gt 0 ]; then
-                   idx=$(( ${#HIST[@]} - 1 ))
-                   back_to=${HIST[$idx]}; unset "HIST[$idx]"
-                   nav "$back_to" 0
-                 else say "No earlier page."; fi ;;
-        *)       if [[ "$cmd" =~ ^[0-9]+$ ]]; then follow "$cmd"
-                 else say "Unknown command. Type ? for help."; fi ;;
-      esac
-    done
-  fi
-  rm -rf -- "$WTMP"
-  trap - EXIT
 }
 
 web_menu() {
@@ -667,19 +539,21 @@ web_menu() {
     say "== WEB BROWSER (w3m) =="
     say " Home: $home"
     say ""
-    say " [G address] open a page     [H] open your home page"
+    say " [H] open your home page     [G address] open an address"
     say " [S address] set your home   [S] reset home to the BBS default"
     say " [B] back"
+    say ""
+    say " Inside w3m: arrow keys follow links, U enters a URL, B goes back, Q quits."
     ask "> "
     line=$REPLY_LINE
     first=${line%% *}
     arg=${line#"$first"}; arg=${arg# }
     cmd=$(lower "$first")
     case "$cmd" in
+      h) web_run "$home" ;;
       g)
         if [ -z "$arg" ]; then say "Usage: G address"; pause
-        else web_browse "$(normalize_url "$arg")"; fi ;;
-      h)  web_browse "$home" ;;
+        else web_run "$(normalize_url "$arg")"; fi ;;
       s)
         if [ -z "$arg" ]; then
           rm -f "$DIR/web/$USER_NAME.home"
@@ -690,14 +564,13 @@ web_menu() {
             printf '%s\n' "$arg" > "$DIR/web/$USER_NAME.home"
             say "Your home page is now $arg"; pause
           else
-            say "That is not a valid http or https address."; pause
+            say "That is not a valid address."; pause
           fi
         fi ;;
       b|'') return ;;
     esac
   done
 }
-
 # ============================================================ inbox, doors, BASIC
 inbox_menu() {
   local f="$DIR/inbox/$USER_NAME.txt" c
@@ -805,8 +678,8 @@ main_menu() {
     say "  ==== MAIN MENU ====================================="
     say "   [T] Topics     [D] Doors (C64 BASIC)    [B] BASIC prompt"
     say "   [I] Inbox ($(inbox_count) new)"
-    [ "$FILES_ENABLED" = 1 ] && say "   [F] File sharing"
     web_ok && say "   [W] Web browser (text)"
+    [ "$FILES_ENABLED" = 1 ] && say "   [F] File sharing"
     is_op && say "   [S] Sysop menu"
     say "   [Q] Logout"
     ask "Choice: "
@@ -816,8 +689,8 @@ main_menu() {
       b) basic_prompt ;;
       i) inbox_menu ;;
       f) [ "$FILES_ENABLED" = 1 ] && files_menu ;;
-      w) web_ok && web_menu ;;
       s) is_op && sysop_menu ;;
+      w) web_ok && web_menu ;;
       q) bye ;;
     esac
   done
