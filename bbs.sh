@@ -74,6 +74,7 @@ load_config() {
   : "${OLLAMA_URL:=http://localhost:11434}" "${COOLDOWN_MIN:=15}" "${COOLDOWN_MAX:=45}"
   : "${IDLE_TIMEOUT:=900}" "${BASIC_MAX_STEPS:=2000000}" "${BASIC_MAX_OUTPUT:=200000}"
   : "${FILES_ENABLED:=1}" "${UPLOADS_DIR:=uploads}" "${MAX_UPLOAD_KB:=512}"
+  : "${WEB_ENABLED:=1}" "${WEB_HOME:=https://wiby.me/}" "${WEB_TIMEOUT:=30}"
   BOT_LC=$(lower "$BOT_USER")
   case "$UPLOADS_DIR" in
     /*) UPL=$UPLOADS_DIR ;;
@@ -484,6 +485,102 @@ files_menu() {
                p=$(file_at "$arg") && rm -f -- "$p" && log_event "FILEDEL $(basename "$p") by $USER_NAME"
              fi ;;
       b|'')  return ;;
+    esac
+  done
+}
+
+# ============================================================ web browser (w3m)
+web_ok() { [ "$WEB_ENABLED" = 1 ] && command -v w3m >/dev/null 2>&1; }
+
+# Only plain http and https addresses. Blocks file:// and anything that starts with '-'.
+valid_url() {
+  local re='^https?://[]A-Za-z0-9._~:/?#@!$&*+,;=%()[-]+$'
+  [[ "$1" =~ $re ]]
+}
+
+# Adds https:// when the caller typed a bare domain.
+normalize_url() {
+  case "$1" in
+    http://*|https://*) printf '%s' "$1" ;;
+    *) printf 'https://%s' "$1" ;;
+  esac
+}
+
+user_home() {  # the caller's own homepage, or the sysop's default
+  local f="$DIR/web/$USER_NAME.home" h
+  if [ -s "$f" ]; then
+    h=$(head -n 1 "$f")
+    if valid_url "$h"; then printf '%s' "$h"; return; fi
+  fi
+  printf '%s' "$WEB_HOME"
+}
+
+# Runs w3m in the background and kills it if it runs past WEB_TIMEOUT.
+fetch_page() {  # url outfile
+  local url=$1 out=$2 pid killer rc
+  w3m -dump -cols 78 -no-cookie "$url" > "$out" 2>/dev/null &
+  pid=$!
+  ( sleep "$WEB_TIMEOUT"; kill "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  killer=$!
+  wait "$pid"; rc=$?
+  kill "$killer" 2>/dev/null
+  wait "$killer" 2>/dev/null
+  return "$rc"
+}
+
+web_show() {  # url: fetch, then show it with the file pager
+  local url=$1 tmp
+  if ! valid_url "$url"; then
+    say "That is not a valid http or https address."; pause; return
+  fi
+  say "Fetching $url ..."
+  tmp=$(mktemp "$DIR/.web.XXXXXX")
+  fetch_page "$url" "$tmp"
+  if [ ! -s "$tmp" ]; then
+    say "Nothing came back. The site may be down, slow, or blocking text browsers."
+    rm -f "$tmp"; pause; return
+  fi
+  head -c 200000 "$tmp" > "$tmp.cut" && mv "$tmp.cut" "$tmp"
+  log_event "WEB $USER_NAME $url"
+  view_file "$tmp"
+  rm -f "$tmp"
+}
+
+web_menu() {
+  local line first arg cmd home
+  while :; do
+    home=$(user_home)
+    clear_screen
+    say "== WEB BROWSER (w3m, text only) =="
+    say " Home: $home"
+    say ""
+    say " [G address] go to a page    [H] home page"
+    say " [S address] set your home   [S] reset your home to the default"
+    say " [B] back"
+    ask "> "
+    line=$REPLY_LINE
+    first=${line%% *}
+    arg=${line#"$first"}; arg=${arg# }
+    cmd=$(lower "$first")
+    case "$cmd" in
+      g)
+        if [ -z "$arg" ]; then say "Usage: G address"; pause
+        else web_show "$(normalize_url "$arg")"; fi ;;
+      h)  web_show "$home" ;;
+      s)
+        if [ -z "$arg" ]; then
+          rm -f "$DIR/web/$USER_NAME.home"
+          say "Your home page is back to the BBS default."; pause
+        else
+          arg=$(normalize_url "$arg")
+          if valid_url "$arg"; then
+            printf '%s\n' "$arg" > "$DIR/web/$USER_NAME.home"
+            say "Your home page is now $arg"; pause
+          else
+            say "That is not a valid http or https address."; pause
+          fi
+        fi ;;
+      b|'') return ;;
     esac
   done
 }
