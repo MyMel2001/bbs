@@ -515,17 +515,10 @@ user_home() {  # the caller's own homepage, or the sysop's default
   printf '%s' "$WEB_HOME"
 }
 
-# Runs w3m in the background and kills it if it runs past WEB_TIMEOUT.
+# Runs w3m.
 fetch_page() {  # url outfile
   local url=$1 pid killer rc
-  w3m -cols 78 -no-cookie "$url"
-  pid=$!
-  ( sleep "$WEB_TIMEOUT"; kill "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
-  killer=$!
-  wait "$pid"; rc=$?
-  kill "$killer" 2>/dev/null
-  wait "$killer" 2>/dev/null
-  return "$rc"
+  w3m -cols 78 -no-cookie "$WEB_HOME"
 }
 
 web_show() {  # url: fetch, then show it with the file pager
@@ -554,7 +547,7 @@ web_menu() {
     say "== WEB BROWSER (w3m, text only) =="
     say " Home: $home"
     say ""
-    say " [G address] go to a page    [H] home page"
+    say " [H] home page"
     say " [S address] set your home   [S] reset your home to the default"
     say " [B] back"
     ask "> "
