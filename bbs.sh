@@ -489,12 +489,12 @@ files_menu() {
   done
 }
 
-# ============================================================ web browser (w3m)
+# ============================================================ web browser (w3m, interactive)
 web_ok() { [ "$WEB_ENABLED" = 1 ] && command -v w3m >/dev/null 2>&1; }
 
 # Only plain http and https addresses. Blocks file:// and anything that starts with '-'.
 valid_url() {
-  local re='^https?://[]A-Za-z0-9._~:/?#@!$&*+,;=%()[-]+$'
+  local re='^https?://[][A-Za-z0-9._~:/?#@!$&*+,;=%()'"'"'-]+$'
   [[ "$1" =~ $re ]]
 }
 
@@ -515,28 +515,225 @@ user_home() {  # the caller's own homepage, or the sysop's default
   printf '%s' "$WEB_HOME"
 }
 
-# Runs w3m.
-fetch_page() {  # url outfile
-  local url=$1 pid killer rc
-  w3m -cols 78 -no-cookie "$WEB_HOME"
+# abs_url <base-page> <href>: the absolute http(s) address for a link, or fails for links we skip
+abs_url() {
+  local base=$1 href=$2 b sh path dir u
+  b=${base%%[?#]*}
+  sh=$(printf '%s' "$b" | sed -E 's#^(https?://[^/]+).*#\1#')
+  path=${b#"$sh"}; [ -z "$path" ] && path=/
+  dir=${path%/*}/
+  case "$href" in
+    "")                                  u=$base ;;
+    http://*|https://*)                  u=$href ;;
+    //*)                                  u=${sh%%:*}:$href ;;
+    /*)                                  u=$sh$href ;;
+    \?*)                                 u=$b$href ;;
+    \#*|mailto:*|javascript:*|tel:*|data:*) return 1 ;;
+    *)                                   u=$sh$dir$href ;;
+  esac
+  while [[ "$u" == *"/./"* ]]; do u=${u/\/.\///}; done
+  while [[ "$u" =~ /[^/]+/\.\./ ]]; do u=${u/\/[^\/]*\/..\//\/}; done
+  valid_url "$u" || return 1
+  printf '%s' "$u"
 }
 
-web_show() {  # url: fetch, then show it with the file pager
-  local url=$1 tmp
-  if ! valid_url "$url"; then
-    say "That is not a valid http or https address."; pause; return
-  fi
-  say "Fetching $url ..."
-  tmp=$(mktemp "$DIR/.web.XXXXXX")
-  fetch_page "$url" "$tmp"
-  if [ ! -s "$tmp" ]; then
-    say "Nothing came back. The site may be down, slow, or blocking text browsers."
-    rm -f "$tmp"; pause; return
-  fi
-  head -c 200000 "$tmp" > "$tmp.cut" && mv "$tmp.cut" "$tmp"
+# Percent-encodes a value for a form submission.
+urlenc() {
+  local s=$1 i c h out=""
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case "$c" in
+      [A-Za-z0-9._~-]) out+=$c ;;
+      *) printf -v h '%%%02X' "'$c"; out+=$h ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# fetch_page <outfile> <postfile-or-empty> <url>: raw HTML, killed after WEB_TIMEOUT seconds
+fetch_page() {
+  local out=$1 post=$2 url=$3 pid killer rc
+  local -a opt
+  opt=(-dump_source -cols 78)
+  [ -n "$post" ] && opt+=(-post "$post")
+  mkdir -p "$DIR/web/jar/$USER_NAME"
+  HOME="$DIR/web/jar/$USER_NAME" w3m "${opt[@]}" "$url" > "$out" 2>/dev/null &
+  pid=$!
+  ( sleep "$WEB_TIMEOUT"; kill "$pid" ) </dev/null >/dev/null 2>&1 &
+  killer=$!
+  wait "$pid"; rc=$?
+  kill "$killer" 2>/dev/null; wait "$killer" 2>/dev/null
+  return "$rc"
+}
+
+# html_to_text <src> <out>: readable text from saved HTML, with control bytes removed
+html_to_text() {
+  w3m -T text/html -dump -cols 78 < "$1" 2>/dev/null \
+    | tr -d '\000-\010\013\014\015\016-\037\177' | head -n 3000 > "$2"
+}
+
+# Fetches a page and rebuilds the text, link and form lists in $WTMP. Returns 0 on success.
+load_page() {  # url postfile-or-empty
+  local url=$1 post=$2 kind a b c d e u fu m cnt i
+  fetch_page "$WTMP/src.new" "$post" "$url" || true
+  if [ ! -s "$WTMP/src.new" ]; then rm -f "$WTMP/src.new"; return 1; fi
+  mv -f "$WTMP/src.new" "$WTMP/src"
   log_event "WEB $USER_NAME $url"
-  view_file "$tmp"
-  rm -f "$tmp"
+  html_to_text "$WTMP/src" "$WTMP/text.new" && mv -f "$WTMP/text.new" "$WTMP/text"
+  awk -f "$DIR/web-extract.awk" "$WTMP/src" > "$WTMP/parts"
+
+  LN_URL=(); LN_TXT=(); FM_METHOD=(); FM_ACTION=()
+  while IFS=$'\037' read -r kind a b c d e; do
+    case "$kind" in
+      L) if u=$(abs_url "$url" "$a"); then
+           LN_URL+=("$u"); LN_TXT+=("${b:-(no text)}")
+         fi ;;
+      F) if fu=$(abs_url "$url" "$c"); then
+           m=$(lower "$b"); [ -z "$m" ] && m=get
+           FM_METHOD[a]=$m; FM_ACTION[a]=$fu
+         fi ;;
+    esac
+  done < "$WTMP/parts"
+
+  : > "$WTMP/menu"
+  for ((i = 0; i < ${#LN_URL[@]}; i++)); do
+    printf '[%d] %s\n' "$((i + 1))" "$(printf '%s' "${LN_TXT[$i]}" | cut -c1-70)" >> "$WTMP/menu"
+  done
+  for a in "${!FM_ACTION[@]}"; do
+    cnt=$(awk -F'\037' -v n="$a" '$1=="I" && $2==n {c++} END {print c + 0}' "$WTMP/parts")
+    printf '[F%s] %s form, %s field(s)\n' "$a" "${FM_METHOD[$a]}" "$cnt" >> "$WTMP/menu"
+  done
+  return 0
+}
+
+# page_file <file>: shows a file 20 lines at a time. Q stops early.
+page_file() {
+  local n=0 l
+  exec 3< "$1"
+  while IFS= read -r l <&3; do
+    printf '%s\r\n' "$l"
+    n=$((n + 1))
+    if [ $((n % 20)) -eq 0 ]; then
+      ask "-- more -- [ENTER] continue, Q to stop: "
+      case "$(lower "$REPLY_LINE")" in q) break ;; esac
+    fi
+  done
+  exec 3<&-
+}
+
+show_page() {
+  clear_screen
+  say "== $PAGE =="
+  say "--------------------------------------------------------------"
+  if [ -s "$WTMP/text" ]; then page_file "$WTMP/text"; else say "(this page has no text)"; fi
+  say "--------------------------------------------------------------"
+  if [ -s "$WTMP/menu" ]; then page_file "$WTMP/menu"; else say "(no links or forms)"; fi
+  say "Type a number to follow a link, F n to fill in form n, ? for help."
+}
+
+# nav <url> <postfile-or-empty> <push 1|0>: loads a page and makes it current
+nav() {
+  local url=$1 post=$2 push=$3
+  if ! load_page "$url" "$post"; then
+    say "That page could not be loaded. It may be down, slow, or blocking text browsers."
+    pause; return 1
+  fi
+  if [ "$push" = 1 ] && [ -n "$PAGE" ]; then HIST+=("$PAGE"); fi
+  PAGE=$url
+  show_page
+}
+
+# Asks for each field of form n, then sends the form.
+fill_form() {
+  local n data="" method action kind f type nm val o sep
+  n=$((10#$1))
+  if [ -z "${FM_ACTION[$n]+x}" ]; then say "There is no form $n on this page."; pause; return; fi
+  method=${FM_METHOD[$n]}; action=${FM_ACTION[$n]}
+  say "Filling in form $n. Press ENTER to keep the value shown in [brackets]."
+  while IFS=$'\037' read -r kind f type nm val; do
+    [ "$kind" = I ] || continue
+    case "$type" in
+      hidden|fixed) ;;
+      password)
+        ask_secret "$nm: "
+        [ -n "$REPLY_LINE" ] && val=$REPLY_LINE ;;
+      select)
+        say "$nm choices (type the value):"
+        awk -F'\037' -v n="$n" -v s="$nm" '$1=="O" && $2==n && $3==s {print "   " $4 "   " $5}' "$WTMP/parts" \
+          | while IFS= read -r o; do say "$o"; done
+        ask "$nm [$val]: "
+        [ -n "$REPLY_LINE" ] && val=$REPLY_LINE ;;
+      *)
+        ask "$nm [$val]: "
+        [ -n "$REPLY_LINE" ] && val=$REPLY_LINE ;;
+    esac
+    data=${data}${data:+&}$(urlenc "$nm")=$(urlenc "$val")
+  done < <(awk -F'\037' -v n="$n" '$1=="I" && $2==n' "$WTMP/parts")
+
+  if [ "$method" = post ]; then
+    printf '%s' "$data" > "$WTMP/post"
+    nav "$action" "$WTMP/post" 1
+  else
+    sep='?'; case "$action" in *\?*) sep='&' ;; esac
+    if [ -n "$data" ]; then nav "$action$sep$data" "" 1; else nav "$action" "" 1; fi
+  fi
+}
+
+follow() {  # link number
+  local n=$((10#$1))
+  if [ "$n" -ge 1 ] && [ "$n" -le "${#LN_URL[@]}" ]; then
+    nav "${LN_URL[$((n - 1))]}" "" 1
+  else
+    say "There is no link $n on this page."
+  fi
+}
+
+web_help() {
+  say ""
+  say " <number>  follow a numbered link"
+  say " F <n>     fill in and send form n"
+  say " G <addr>  go to an address"
+  say " B  back    H  home    R  reload    V  show this page again"
+  say " Q  leave the browser"
+  say ""
+}
+
+# web_browse <url>: the interactive browser, until the caller types Q
+web_browse() {
+  local line cmd arg idx back_to
+  if ! valid_url "$1"; then say "That is not a valid http or https address."; pause; return; fi
+  WTMP=$(mktemp -d "$DIR/.web.XXXXXX")
+  trap 'rm -rf -- "$WTMP"' EXIT
+  HIST=(); PAGE=""
+  if nav "$1" "" 0; then
+    while :; do
+      ask "web> "
+      line=$REPLY_LINE
+      cmd=${line%% *}; arg=${line#"$cmd"}; arg=${arg# }
+      cmd=$(lower "$cmd")
+      case "$cmd" in
+        "")      ;;
+        q)       break ;;
+        \?|help) web_help ;;
+        v)       show_page ;;
+        r)       nav "$PAGE" "" 0 ;;
+        h)       nav "$(user_home)" "" 1 ;;
+        g)       if [ -n "$arg" ]; then nav "$(normalize_url "$arg")" "" 1
+                 else say "Usage: G address"; fi ;;
+        b)       if [ "${#HIST[@]}" -gt 0 ]; then
+                   idx=$(( ${#HIST[@]} - 1 ))
+                   back_to=${HIST[$idx]}; unset "HIST[$idx]"
+                   nav "$back_to" "" 0
+                 else say "No earlier page."; fi ;;
+        f)       if [[ "$arg" =~ ^[0-9]+$ ]]; then fill_form "$arg"
+                 else say "Usage: F number"; fi ;;
+        *)       if [[ "$cmd" =~ ^[0-9]+$ ]]; then follow "$cmd"
+                 else say "Unknown command. Type ? for help."; fi ;;
+      esac
+    done
+  fi
+  rm -rf -- "$WTMP"
+  trap - EXIT
 }
 
 web_menu() {
@@ -544,11 +741,11 @@ web_menu() {
   while :; do
     home=$(user_home)
     clear_screen
-    say "== WEB BROWSER (w3m, text only) =="
+    say "== WEB BROWSER (w3m) =="
     say " Home: $home"
     say ""
-    say " [H] home page"
-    say " [S address] set your home   [S] reset your home to the default"
+    say " [G address] open a page     [H] open your home page"
+    say " [S address] set your home   [S] reset home to the BBS default"
     say " [B] back"
     ask "> "
     line=$REPLY_LINE
@@ -558,8 +755,8 @@ web_menu() {
     case "$cmd" in
       g)
         if [ -z "$arg" ]; then say "Usage: G address"; pause
-        else web_show "$(normalize_url "$arg")"; fi ;;
-      h)  web_show "$home" ;;
+        else web_browse "$(normalize_url "$arg")"; fi ;;
+      h)  web_browse "$home" ;;
       s)
         if [ -z "$arg" ]; then
           rm -f "$DIR/web/$USER_NAME.home"
