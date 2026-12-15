@@ -17,6 +17,18 @@ clear_screen() { printf '\033[2J\033[H'; }
 log_event()    { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$DIR/logs/access.log"; }
 seed()         { [ -e "$1" ] || cat > "$1"; }   # create a file from stdin if it is missing
 
+telnet_strip() {
+  perl -e '$|=1; binmode STDIN; binmode STDOUT; my ($c,$s,$b)=("",0,0);
+  while (read(STDIN,$c,1)) { $b=ord $c;
+    if ($s==0) { if ($b==255) {$s=1} else {print $c} }
+    elsif ($s==1) { if ($b==255) {print $c; $s=0} elsif ($b>=251 && $b<=254) {$s=2} elsif ($b==250) {$s=3} else {$s=0} }
+    elsif ($s==2) { $s=0 }
+    elsif ($s==3) { $s=4 if $b==255 }
+    elsif ($s==4) { $s = ($b==240) ? 0 : 3 }
+  }'
+}
+
+
 # Print a text file with CRLF endings, substituting {BBS_NAME} {USER} {BOT}
 show_file() {
   local line
@@ -516,18 +528,29 @@ user_home() {  # the caller's own homepage, or the sysop's default
 }
 
 # web_run <url>: gives the caller's terminal to w3m until they quit it.
-# w3m needs a terminal, and the telnet socket isn't one, so script(1) makes a pseudo-terminal.
 web_run() {
-  local url=$1 q
+  local url=$1 q fifo filt
   if ! valid_url "$url"; then say "That is not a valid address."; pause; return; fi
   mkdir -p "$DIR/web/jar/$USER_NAME"
   log_event "WEB $USER_NAME $url"
   q=$(printf '%q' "$url")
+  fifo=$(mktemp -u "$DIR/.keys.XXXXXX"); mkfifo "$fifo"
+
+  # Ask the client for character-at-a-time mode: WILL SGA, WILL ECHO, DO SGA
+  printf '\377\373\003\377\373\001\377\375\003'
+  telnet_strip <&0 > "$fifo" &
+  filt=$!
+
   if [ "$(uname -s)" = Darwin ]; then
-    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -q /dev/null w3m -cols 40 "$url"
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -q /dev/null w3m -cols 40 "$url" < "$fifo"
   else
-    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null < "$fifo"
   fi
+
+  kill "$filt" 2>/dev/null; wait "$filt" 2>/dev/null
+  rm -f "$fifo"
+  # Back to line mode for the BBS menus: WONT SGA, WONT ECHO, DONT SGA
+  printf '\377\374\003\377\374\001\377\376\003'
   clear_screen
 }
 
