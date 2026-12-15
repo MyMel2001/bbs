@@ -527,7 +527,6 @@ user_home() {  # the caller's own homepage, or the sysop's default
   printf '%s' "$WEB_HOME"
 }
 
-# web_run <url>: gives the caller's terminal to w3m until they quit it.
 web_run() {
   local url=$1 q fifo filt
   if ! valid_url "$url"; then say "That is not a valid address."; pause; return; fi
@@ -538,7 +537,9 @@ web_run() {
 
   # Ask the client for character-at-a-time mode: WILL SGA, WILL ECHO, DO SGA
   printf '\377\373\003\377\373\001\377\375\003'
-  telnet_strip <&0 > "$fifo" &
+
+  exec 3<&0                              # keep the socket on fd 3 before backgrounding
+  telnet_strip <&3 > "$fifo" &
   filt=$!
 
   if [ "$(uname -s)" = Darwin ]; then
@@ -548,6 +549,7 @@ web_run() {
   fi
 
   kill "$filt" 2>/dev/null; wait "$filt" 2>/dev/null
+  exec 3<&-
   rm -f "$fifo"
   # Back to line mode for the BBS menus: WONT SGA, WONT ECHO, DONT SGA
   printf '\377\374\003\377\374\001\377\376\003'
