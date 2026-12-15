@@ -517,8 +517,8 @@ user_home() {  # the caller's own homepage, or the sysop's default
 
 # Runs w3m in the background and kills it if it runs past WEB_TIMEOUT.
 fetch_page() {  # url outfile
-  local url=$1 out=$2 pid killer rc
-  w3m -dump -cols 78 -no-cookie "$url" > "$out" 2>/dev/null &
+  local url=$1 pid killer rc
+  w3m -cols 78 -no-cookie "$url"
   pid=$!
   ( sleep "$WEB_TIMEOUT"; kill "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
   killer=$!
