@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+# bbs.sh - a telnet bulletin board for macOS and Linux (ncat + bash + awk)
+#
+#   bash bbs.sh            start listening (creates any missing files first)
+#   bash bbs.sh session    internal: ncat runs this once per caller
+#
+# Needs: ncat (nmap), awk, curl, jq.   Optional: Ollama, for the sysop bot.
+
+export LC_ALL=C
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$DIR" || exit 1
+
+# ============================================================ helpers
+lower()        { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+say()          { printf '%s\r\n' "$*"; }
+clear_screen() { printf '\033[2J\033[H'; }
+log_event()    { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$DIR/logs/access.log"; }
+seed()         { [ -e "$1" ] || cat > "$1"; }   # create a file from stdin if it is missing
+
+# Print a text file with CRLF endings, substituting {BBS_NAME} {USER} {BOT}
+show_file() {
+  local line
+  [ -f "$DIR/$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line//'{BBS_NAME}'/$BBS_NAME}
+    line=${line//'{USER}'/$USER_NAME}
+    line=${line//'{BOT}'/$BOT_USER}
+    printf '%s\r\n' "$line"
+  done < "$DIR/$1"
+}
+
+# Read one caller line into REPLY_LINE. Strips CR and control bytes (telnet IAC noise).
+readline() {
+  local l
+  IFS= read -r -t "${IDLE_TIMEOUT:-900}" l || return 1
+  l=${l%$'\r'}
+  REPLY_LINE=$(printf '%s' "$l" | tr -cd '\040-\176')
+}
+ask() {
+  printf '%s' "$1"
+  readline || { log_event "DROP ${USER_NAME:-anon} ${NCAT_REMOTE_ADDR:-?}"; exit 0; }
+}
+ask_secret() {                         # ask the server to echo for us, so the client stays quiet
+  printf '\377\373\001'                # IAC WILL ECHO
+  printf '%s' "$1"
+  readline || exit 0
+  printf '\377\374\001\r\n'            # IAC WONT ECHO
+}
+pause() { ask "[ press ENTER ]"; }
+
+# Tiny cross-platform lock (macOS has no flock by default)
+acquire() {
+  local n=0
+  until mkdir "$1" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -gt 100 ] && rmdir "$1" 2>/dev/null
+    sleep 0.05
+  done
+}
+release() { rmdir "$1" 2>/dev/null; }
+
+sha256_hex() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
+  else openssl dgst -sha256 | awk '{print $NF}'; fi
+}
+hash_pw()    { printf '%s:%s' "$1" "$2" | sha256_hex; }
+random_hex() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+# ============================================================ setup
+load_config() {
+  . "$DIR/config.env"
+  : "${BBS_NAME:=NodeMixaholic BBS}" "${PORT:=8444}" "${BOT_USER:=Samantha}" "${BOT_MODEL:=sparksammy/samantha-4-combo:small}"
+  : "${OLLAMA_URL:=http://localhost:11434}" "${COOLDOWN_MIN:=15}" "${COOLDOWN_MAX:=45}"
+  : "${IDLE_TIMEOUT:=900}" "${BASIC_MAX_STEPS:=2000000}" "${BASIC_MAX_OUTPUT:=200000}"
+  BOT_LC=$(lower "$BOT_USER")
+}
+
+init_files() {
+  mkdir -p "$DIR/doors" "$DIR/boards" "$DIR/inbox" "$DIR/cooldown" "$DIR/logs"
+
+  seed "$DIR/config.env" <<'EOF'
+# BBS settings. Read fresh for every caller, so edits apply immediately.
+BBS_NAME="NodeMixaholic BBS"
+PORT=8444
+BOT_USER="Samantha"              # the sysop bot's username (reserved; @mention it in topics)
+BOT_MODEL="sparksammy/samantha-4-combo:small"          # any model you have pulled into Ollama
+OLLAMA_URL="http://localhost:11434"
+COOLDOWN_MIN=15               # seconds between posts (random between MIN and MAX)
+COOLDOWN_MAX=45
+IDLE_TIMEOUT=900              # disconnect after this many idle seconds
+BASIC_MAX_STEPS=2000000       # sandbox: statements allowed per run
+BASIC_MAX_OUTPUT=200000       # sandbox: bytes of output allowed per run
+EOF
+
+  seed "$DIR/login-screen.txt" <<'EOF'
+  +--------------------------------------------------+
+  |        W E L C O M E   T O   {BBS_NAME}
+  |        dial-up nostalgia, one line at a time
+  +--------------------------------------------------+
+EOF
+
+  seed "$DIR/welcome.txt" <<'EOF'
+Welcome back, {USER}!
+
+  - Mention someone with @name in a topic and they get an inbox notice.
+  - Mention @{BOT} in a topic to chat with the sysop's AI bot.
+  - You may post once every 15-45 seconds. Be kind.
+  - Doors (C64 BASIC programs) live in doors/. The BASIC prompt is a safe sandbox.
+EOF
+
+  seed "$DIR/goodbye.txt" <<'EOF'
+Thanks for calling {BBS_NAME}. Hang up and come back soon!
+EOF
+
+  seed "$DIR/ops.txt" <<'EOF'
+# Sysops: one lowercase username per line. Lines starting with # are ignored.
+# The first account ever registered is added here automatically.
+nodemixaholic
+EOF
+
+  seed "$DIR/users.db" </dev/null          # username|salt|hash|date
+
+  seed "$DIR/topics.txt" <<'EOF'
+# Topics: slug|Title|Description   (edit freely; lines starting with # are ignored)
+general|General Chat|Say hello, talk about anything.
+retro|Retro Computing|C64, Amiga, Apple II and friends.
+tech|Technology|Code, hardware, software and the internet.
+linux|Linux|Linux software, kernels, and help.
+techhelp|Tech Help|Get tech help from tech nerds.
+EOF
+  awk -F'|' '!/^[ \t]*#/ && NF >= 2 {print $1}' "$DIR/topics.txt" | while read -r s; do
+    [ -e "$DIR/boards/$s.txt" ] || : > "$DIR/boards/$s.txt"
+  done
+
+  seed "$DIR/doors/hello.bas" <<'EOF'
+10 REM HELLO WORLD DOOR
+20 PRINT CHR$(147)
+30 PRINT "HELLO FROM C64 BASIC!"
+40 PRINT
+50 FOR I=1 TO 5
+60 PRINT "  ";I;" SQUARED IS ";I*I
+70 NEXT I
+80 PRINT
+90 PRINT "THAT'S ALL, FOLKS."
+EOF
+
+  seed "$DIR/doors/guess.bas" <<'EOF'
+10 REM GUESS THE NUMBER GAME (1-100)
+20 PRINT CHR$(147)
+30 N=INT(RND(1)*100)+1
+40 T=0
+50 PRINT "I'M THINKING OF A NUMBER FROM 1 TO 100."
+60 INPUT "YOUR GUESS: ";G
+70 T=T+1
+80 IF G<N THEN PRINT "TOO LOW.":GOTO 60
+90 IF G>N THEN PRINT "TOO HIGH.":GOTO 60
+100 PRINT "GOT IT IN";T;"TRIES!"
+110 END
+EOF
+}
+
+# ============================================================ users and login
+user_exists() { awk -F'|' -v u="$1" '$1 == u {found = 1} END {exit !found}' "$DIR/users.db"; }
+
+is_op() {
+  awk -v u="$USER_NAME" '/^[ \t]*#/ {next} {sub(/[ \t\r]+$/, "")} tolower($0) == u {f = 1} END {exit !f}' "$DIR/ops.txt"
+}
+
+inbox_count() {
+  local n
+  n=$(awk 'END {print NR + 0}' "$DIR/inbox/$USER_NAME.txt" 2>/dev/null)
+  echo "${n:-0}"
+}
+
+do_login() {
+  local u pw rec salt want
+  ask "Username: "; u=$(lower "$REPLY_LINE")
+  ask_secret "Password: "; pw=$REPLY_LINE
+  rec=$(awk -F'|' -v u="$u" '$1 == u {print $2 "|" $3; exit}' "$DIR/users.db")
+  if [ -n "$rec" ]; then
+    salt=${rec%%|*}; want=${rec#*|}
+    if [ "$(hash_pw "$salt" "$pw")" = "$want" ]; then USER_NAME=$u; return 0; fi
+  fi
+  say "Invalid username or password."
+  sleep 1
+  return 1
+}
+
+do_register() {
+  local u p1 p2 salt count
+  ask "Pick a username (3-16 letters, digits or _): "; u=$(lower "$REPLY_LINE")
+  if [[ ! "$u" =~ ^[a-z0-9_]+$ ]] || [ "${#u}" -lt 3 ] || [ "${#u}" -gt 16 ]; then
+    say "Usernames are 3-16 characters: a-z, 0-9 and _."; return 1
+  fi
+  if [ "$u" = "$BOT_LC" ]; then say "That name belongs to the sysop bot."; return 1; fi
+  if user_exists "$u"; then say "That name is taken."; return 1; fi
+  ask_secret "Password (4+ characters): "; p1=$REPLY_LINE
+  if [ "${#p1}" -lt 4 ]; then say "Too short."; return 1; fi
+  ask_secret "Type it again: "; p2=$REPLY_LINE
+  if [ "$p1" != "$p2" ]; then say "Passwords did not match."; return 1; fi
+
+  salt=$(random_hex)
+  acquire "$DIR/.lock-users"
+  count=$(awk 'END {print NR + 0}' "$DIR/users.db")
+  printf '%s|%s|%s|%s\n' "$u" "$salt" "$(hash_pw "$salt" "$p1")" "$(date '+%Y-%m-%d')" >> "$DIR/users.db"
+  [ "$count" -eq 0 ] && echo "$u" >> "$DIR/ops.txt"
+  release "$DIR/.lock-users"
+
+  USER_NAME=$u
+  [ "$count" -eq 0 ] && say "You are the first user here, so you are the SYSOP."
+  return 0
+}
+
+login_or_register() {
+  while :; do
+    clear_screen
+    show_file login-screen.txt
+    say ""
+    say "   [L] Login      [R] Register      [Q] Disconnect"
+    ask "Choice: "
+    case "$(lower "$REPLY_LINE")" in
+      l) do_login && return 0 ;;
+      r) do_register && return 0 ;;
+      q) return 1 ;;
+    esac
+  done
+}
+
+bye() {
+  clear_screen
+  show_file goodbye.txt
+  log_event "LOGOUT ${USER_NAME:-anon}"
+  exit 0
+}
+
+# ============================================================ topics and posts
+topic_title()   { awk -F'|' -v s="$1" '$1 == s {print $2; exit}' "$DIR/topics.txt"; }
+topic_slug_at() { awk -F'|' -v N="$1" '/^[ \t]*#/ || NF < 2 {next} {n++} n == N {print $1; exit}' "$DIR/topics.txt"; }
+
+topic_list() {
+  awk -F'|' '/^[ \t]*#/ || NF < 2 {next} {n++; printf "  %2d) %-18s %s\r\n", n, $2, $3}' "$DIR/topics.txt"
+}
+
+show_posts() {
+  if [ ! -s "$1" ]; then say "  (no posts yet - be the first!)"; return; fi
+  tail -n 20 "$1" | awk -F'\t' '{ printf "#%s  %s  <%s>\r\n    %s\r\n", $1, $2, $3, $4 }'
+}
+
+# add_post slug author body   -> sets REPLY_ID
+add_post() {
+  local f="$DIR/boards/$1.txt" lk="$DIR/.lock-board-$1"
+  acquire "$lk"
+  REPLY_ID=$(awk -F'\t' 'BEGIN {m = 0} $1 + 0 > m {m = $1 + 0} END {print m + 1}' "$f")
+  printf '%s\t%s\t%s\t%s\n' "$REPLY_ID" "$(date '+%Y-%m-%d %H:%M')" "$2" "$3" >> "$f"
+  release "$lk"
+}
+
+# Notify @mentioned users, and wake the bot if it was mentioned.
+deliver_mentions() {  # slug author body
+  local slug=$1 author=$2 body=$3 n names
+  names=$(printf '%s' "$body" | grep -oE '@[A-Za-z0-9_]+' | tr -d '@' | tr '[:upper:]' '[:lower:]' | sort -u)
+  for n in $names; do
+    if [ "$n" = "$BOT_LC" ]; then
+      ( bot_reply "$slug" "$author" "$body" ) </dev/null >/dev/null 2>&1 &
+    elif user_exists "$n" && [ "$n" != "$author" ]; then
+      printf '%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$slug" "$author" \
+        "$(printf '%s' "$body" | cut -c1-120)" >> "$DIR/inbox/$n.txt"
+    fi
+  done
+}
+
+post_message() {
+  local slug=$1 now allowed cool body
+  now=$(date +%s)
+  allowed=$(cat "$DIR/cooldown/$USER_NAME" 2>/dev/null)
+  case "$allowed" in ''|*[!0-9]*) allowed=0 ;; esac
+  if [ "$now" -lt "$allowed" ]; then
+    say "Slow down! You can post again in $((allowed - now)) seconds."
+    pause; return
+  fi
+
+  ask "Your message (blank cancels, 300 chars max): "
+  body=$(printf '%s' "$REPLY_LINE" | cut -c1-300)
+  [ -z "$body" ] && return
+
+  add_post "$slug" "$USER_NAME" "$body"
+  cool=$(( RANDOM % (COOLDOWN_MAX - COOLDOWN_MIN + 1) + COOLDOWN_MIN ))
+  echo $((now + cool)) > "$DIR/cooldown/$USER_NAME"
+  deliver_mentions "$slug" "$USER_NAME" "$body"
+  log_event "POST $slug #$REPLY_ID by $USER_NAME"
+  say "Posted as #$REPLY_ID. Your next post is available in about $cool seconds."
+  pause
+}
+
+delete_post() {  # slug id    (sysop)
+  local f="$DIR/boards/$1.txt" lk="$DIR/.lock-board-$1" tmp
+  [[ "$1" =~ ^[a-z0-9-]+$ ]] || return
+  case "$2" in ''|*[!0-9]*) say "Give a numeric post id."; pause; return ;; esac
+  acquire "$lk"
+  tmp=$(mktemp "$DIR/.tmp.XXXXXX")
+  awk -F'\t' -v id="$2" '$1 != id' "$f" > "$tmp" && mv "$tmp" "$f"
+  release "$lk"
+  log_event "DELETE $1 #$2 by $USER_NAME"
+}
+
+view_topic() {
+  local slug=$1 f title c
+  f="$DIR/boards/$slug.txt"
+  title=$(topic_title "$slug")
+  while :; do
+    clear_screen
+    say "== $title ($slug) =="
+    show_posts "$f"
+    say "--------------------------------------------------------"
+    say " [P] post   [R] refresh   [B] back"
+    say " Tip: write @name to notify someone, or @$BOT_USER to chat with the bot."
+    is_op && say " [D <id>] delete a post (sysop)"
+    ask "> "
+    c=$(lower "$REPLY_LINE")
+    case "$c" in
+      p)    post_message "$slug" ;;
+      b)    return ;;
+      d\ *) is_op && delete_post "$slug" "${c#d }" ;;
+    esac
+  done
+}
+
+topics_menu() {
+  local c slug
+  while :; do
+    clear_screen
+    say "== TOPICS =="
+    topic_list
+    say ""
+    ask "Open topic number (B = back): "
+    c=$(lower "$REPLY_LINE")
+    case "$c" in b|'') return ;; esac
+    if [[ "$c" =~ ^[0-9]+$ ]]; then
+      slug=$(topic_slug_at "$c")
+      [ -n "$slug" ] && view_topic "$slug"
+    fi
+  done
+}
+
+# ============================================================ the sysop bot
+bot_reply() {  # slug asker body     (runs in the background)
+  local slug=$1 asker=$2 body=$3 f title ctx prompt payload resp reply
+  f="$DIR/boards/$slug.txt"
+  title=$(topic_title "$slug")
+  ctx=$(tail -n 6 "$f" | awk -F'\t' '{ printf "%s: %s\n", $3, $4 }')
+  prompt="You are $BOT_USER, the sysop's chat bot on the BBS '$BBS_NAME'. Answer in at most 60 words. Plain text only, no markdown, never use the @ sign.
+Topic: $title
+Recent posts:
+$ctx
+
+$asker wrote to you: $body
+
+Your reply:"
+
+  payload=$(jq -n --arg m "$BOT_MODEL" --arg p "$prompt" '{model: $m, prompt: $p, stream: false}') || return 1
+  resp=$(curl -s -m 180 -H 'Content-Type: application/json' -d "$payload" "$OLLAMA_URL/api/generate")
+  reply=$(printf '%s' "$resp" | jq -r '.response // empty' 2>/dev/null \
+          | tr '\t\r\n' '   ' | tr '@' ' ' | cut -c1-400)
+  [ -n "$reply" ] || reply="(my brain is offline right now - ask me again later)"
+  add_post "$slug" "$BOT_USER" "$reply"
+  log_event "BOT replied in $slug to $asker"
+}
+
+# ============================================================ inbox, doors, BASIC
+inbox_menu() {
+  local f="$DIR/inbox/$USER_NAME.txt" c
+  while :; do
+    clear_screen
+    say "== YOUR INBOX: mentions =="
+    if [ -s "$f" ]; then
+      awk -F'\t' '{ printf "%s [%s] <%s> %s\r\n", $1, $2, $3, $4 }' "$f"
+    else
+      say "  (nobody has mentioned you yet)"
+    fi
+    say ""
+    ask "[C] clear   [B] back: "
+    c=$(lower "$REPLY_LINE")
+    case "$c" in
+      c)    : > "$f" ;;
+      b|'') return ;;
+    esac
+  done
+}
+
+door_title() { head -n 3 "$1" | grep -i -m1 'rem' | sed 's/^[0-9 ]*[Rr][Ee][Mm] *//' | cut -c1-40; }
+
+# run_basic <file|""> <door|prompt>
+run_basic() {
+  awk -v MODE="$2" -v PROGFILE="$1" -v MAXSTEPS="$BASIC_MAX_STEPS" -v MAXOUT="$BASIC_MAX_OUTPUT" \
+      -f "$DIR/basic.awk"
+  printf '\r\n'
+}
+
+doors_menu() {
+  local files f c i
+  while :; do
+    files=()
+    clear_screen
+    say "== DOORS: C64 BASIC programs =="
+    for f in "$DIR"/doors/*.bas; do
+      [ -e "$f" ] || continue
+      files+=("$f")
+      say "  $(printf '%2d' "${#files[@]}")) $(basename "$f" .bas)   $(door_title "$f")"
+    done
+    [ "${#files[@]}" -eq 0 ] && say "  (none yet - drop .bas files into doors/)"
+    say ""
+    ask "Run door number (B = back): "
+    c=$(lower "$REPLY_LINE")
+    case "$c" in b|'') return ;; esac
+    if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#files[@]}" ]; then
+      run_basic "${files[$((c - 1))]}" door
+      pause
+    fi
+  done
+}
+
+# ============================================================ sysop
+sysop_menu() {
+  local c slug title desc
+  while :; do
+    clear_screen
+    say "== SYSOP MENU =="
+    say "  [N] new topic    [D] delete a post    [U] user count    [B] back"
+    ask "> "
+    case "$(lower "$REPLY_LINE")" in
+      n)
+        ask "Topic slug (a-z, 0-9, dashes): "; slug=$(lower "$REPLY_LINE")
+        if [[ ! "$slug" =~ ^[a-z0-9-]+$ ]] || [ -n "$(topic_title "$slug")" ]; then
+          say "Bad or existing slug."; pause; continue
+        fi
+        ask "Title: "; title=${REPLY_LINE//|/ }
+        ask "Short description: "; desc=${REPLY_LINE//|/ }
+        printf '%s|%s|%s\n' "$slug" "$title" "$desc" >> "$DIR/topics.txt"
+        : >> "$DIR/boards/$slug.txt"
+        say "Topic created."; pause ;;
+      d)
+        ask "Topic slug: "; slug=$(lower "$REPLY_LINE")
+        ask "Post id to delete: "; delete_post "$slug" "$REPLY_LINE"
+        say "Done."; pause ;;
+      u)
+        say "Registered users: $(awk 'END {print NR + 0}' "$DIR/users.db")"; pause ;;
+      b|'') return ;;
+    esac
+  done
+}
+
+# ============================================================ menus
+main_menu() {
+  while :; do
+    say ""
+    say "  ==== MAIN MENU ====================================="
+    say "   [T] Topics     [D] Doors (C64 BASIC)    [B] BASIC prompt"
+    say "   [I] Inbox ($(inbox_count) new)"
+    is_op && say "   [S] Sysop menu"
+    say "   [Q] Logout"
+    ask "Choice: "
+    case "$(lower "$REPLY_LINE")" in
+      t) topics_menu ;;
+      d) doors_menu ;;
+      b) run_basic "" prompt ;;
+      i) inbox_menu ;;
+      s) is_op && sysop_menu ;;
+      q) bye ;;
+    esac
+  done
+}
+
+session_main() {
+  local n
+  load_config
+  USER_NAME=""
+  log_event "CONNECT ${NCAT_REMOTE_ADDR:-unknown}"
+  login_or_register || bye
+  log_event "LOGIN $USER_NAME from ${NCAT_REMOTE_ADDR:-unknown}"
+  clear_screen
+  show_file welcome.txt
+  n=$(inbox_count)
+  [ "$n" -gt 0 ] && say "*** $n new mention(s) waiting - press I in the menu ***"
+  main_menu
+}
+
+# ============================================================ server
+start_server() {
+  local tool
+  for tool in ncat awk curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || {
+      echo "Missing '$tool'. macOS: brew install nmap jq   |   Debian/Ubuntu: apt install ncat jq curl" >&2
+      exit 1
+    }
+  done
+  init_files
+  load_config
+  [ -f "$DIR/basic.awk" ] || { echo "basic.awk must sit next to bbs.sh" >&2; exit 1; }
+  echo "'$BBS_NAME' listening on port $PORT   (Ctrl-C to stop)"
+  echo "Sysop bot: $BOT_USER, model $BOT_MODEL via $OLLAMA_URL"
+  exec ncat -lk -p "$PORT" --max-conns 64 --sh-exec "\"$BASH\" \"$DIR/bbs.sh\" session"
+}
+
+case "${1:-start}" in
+  start)   start_server ;;
+  session) session_main ;;
+  *)       echo "usage: bash bbs.sh [start]" >&2; exit 1 ;;
+esac
