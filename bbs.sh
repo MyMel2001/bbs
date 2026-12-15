@@ -456,19 +456,10 @@ get_file() {  # path: send the file as base64 so the caller can copy it down
   pause
 }
 
-view_file() {  # path: show a text file a page at a time, with control bytes removed
-  local p=$1 n=0 l
-  exec 3< <(tr -cd '\11\12\40-\176' < "$p")   # file on fd 3, so ask still reads the caller
-  while IFS= read -r l <&3; do
-    printf '%s\r\n' "$l"
-    n=$((n + 1))
-    if [ $((n % 20)) -eq 0 ]; then
-      ask "-- more -- [ENTER] continue, Q to stop: "
-      case "$(lower "$REPLY_LINE")" in q) break ;; esac
-    fi
-  done
-  exec 3<&-
-  say ""
+view_file() {  # path: show a text file, with control bytes removed
+  local p=$1
+  cat "$p" | tr -cd '\11\12\40-\176'
+  echo " "
   pause
 }
 
