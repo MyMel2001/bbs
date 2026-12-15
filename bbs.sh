@@ -528,29 +528,21 @@ user_home() {  # the caller's own homepage, or the sysop's default
 }
 
 web_run() {
-  local url=$1 q fifo filt
+  local url=$1 q
   if ! valid_url "$url"; then say "That is not a valid address."; pause; return; fi
   mkdir -p "$DIR/web/jar/$USER_NAME"
   log_event "WEB $USER_NAME $url"
   q=$(printf '%q' "$url")
-  fifo=$(mktemp -u "$DIR/.keys.XXXXXX"); mkfifo "$fifo"
 
   # Ask the client for character-at-a-time mode: WILL SGA, WILL ECHO, DO SGA
   printf '\377\373\003\377\373\001\377\375\003'
 
-  exec 3<&0                              # keep the socket on fd 3 before backgrounding
-  telnet_strip <&3 > "$fifo" &
-  filt=$!
-
   if [ "$(uname -s)" = Darwin ]; then
-    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -q /dev/null w3m -cols 40 "$url" < "$fifo"
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -q /dev/null w3m -cols 40 "$url"
   else
-    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null < "$fifo"
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null
   fi
 
-  kill "$filt" 2>/dev/null; wait "$filt" 2>/dev/null
-  exec 3<&-
-  rm -f "$fifo"
   # Back to line mode for the BBS menus: WONT SGA, WONT ECHO, DONT SGA
   printf '\377\374\003\377\374\001\377\376\003'
   clear_screen
