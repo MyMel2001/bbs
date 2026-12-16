@@ -4,7 +4,7 @@
 #   bash bbs.sh            start listening (creates any missing files first)
 #   bash bbs.sh session    internal: ncat runs this once per caller
 #
-# Needs: ncat (nmap), awk, curl, jq.   Optional: Ollama, for the sysop bot.
+# Needs: ncat (nmap), awk, perl, curl, jq.   Optional: Ollama, for the sysop bot.
 
 export LC_ALL=C
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,12 +41,18 @@ show_file() {
   done < "$DIR/$1"
 }
 
-# Read one caller line into REPLY_LINE. Strips CR and control bytes (telnet IAC noise).
+# Read one caller line into REPLY_LINE. xfer.pl accepts CR, LF, CR LF or CR NUL,
+# removes telnet commands and control bytes, and notes whether telnet was seen.
+SAW_CR=0
+PENDING=0
+TELNET=0
 readline() {
-  local l
-  IFS= read -r -t "${IDLE_TIMEOUT:-900}" l || return 1
-  l=${l%$'\r'}
-  REPLY_LINE=$(printf '%s' "$l" | tr -cd '\040-\176')
+  local r
+  r=$(perl "$DIR/xfer.pl" line "${IDLE_TIMEOUT:-900}" "$SAW_CR" "$PENDING") || return 1
+  SAW_CR=${r:0:1}
+  [ "${r:1:1}" = 1 ] && TELNET=1
+  PENDING=$((10#${r:2:3}))
+  REPLY_LINE=${r:5}
 }
 ask() {
   printf '%s' "$1"
@@ -417,55 +423,82 @@ file_at() {
   printf '%s' "${FILES_ARR[$(( $1 - 1 ))]}"
 }
 
-# Paste a file as base64 text, then decode it into the uploads folder.
-upload_file() {
-  local name tmp out limit
-  ask "File name (letters, digits, . _ -; 64 max): "; name=$REPLY_LINE
-  if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$name" == *..* ]]; then
-    say "That file name is not allowed."; pause; return
-  fi
-  if [ -e "$UPL/$name" ]; then say "A file with that name already exists."; pause; return; fi
-
-  say "Paste the file as base64 text, a few lines at a time."
-  say "On your computer, make the text with:  base64 < yourfile"
-  say "When you are finished, type a single dot on a line by itself."
-  tmp=$(mktemp "$DIR/.upl.XXXXXX")
-  limit=$(( MAX_UPLOAD_KB * 1400 ))       # base64 is about 4/3 the size of the file
-  while :; do
-    readline || { rm -f "$tmp"; exit 0; }
-    [ "$REPLY_LINE" = "." ] && break
-    printf '%s' "$REPLY_LINE" >> "$tmp"
-    if [ "$(wc -c < "$tmp" | tr -d ' ')" -gt "$limit" ]; then
-      say "Too large. The limit is $MAX_UPLOAD_KB KB."
-      rm -f "$tmp"; pause; return
-    fi
-  done
-
-  out=$(mktemp "$DIR/.dec.XXXXXX")
-  if base64 -d < "$tmp" > "$out" 2>/dev/null || base64 -D < "$tmp" > "$out" 2>/dev/null; then
-    if [ ! -s "$out" ]; then
-      say "Nothing was received."
-    elif [ -e "$UPL/$name" ]; then
-      say "Someone just uploaded a file with that name."
-    else
-      mv "$out" "$UPL/$name"
-      printf '%s|%s|%s|%s\n' "$name" "$USER_NAME" "$(date '+%Y-%m-%d')" "$(wc -c < "$UPL/$name" | tr -d ' ')" >> "$DIR/files.db"
-      log_event "UPLOAD $name by $USER_NAME"
-      say "Shared as $name. Thanks!"
-    fi
+# Ask for a transfer protocol -> sets PROTO, or fails if the caller backs out.
+pick_protocol() {  # send|recv
+  if [ "$1" = send ]; then
+    say " [X] XMODEM   [K] XMODEM-1K   [Y] YMODEM"
   else
-    say "That was not valid base64. Nothing was saved."
+    say " [X] XMODEM (and 1K)   [Y] YMODEM"
   fi
-  rm -f "$tmp" "$out"
+  ask "Protocol (blank cancels): "
+  PROTO=$(lower "$REPLY_LINE")
+  case "$1:$PROTO" in
+    *:x|*:y|send:k) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$1" != *..* ]]; }
+
+store_upload() {  # temp-path name
+  if ! valid_name "$2"; then say "$2: that file name is not allowed."
+  elif [ ! -s "$1" ]; then say "$2: nothing was received."
+  elif [ -e "$UPL/$2" ]; then say "$2: a file with that name already exists."
+  else
+    mv "$1" "$UPL/$2"
+    printf '%s|%s|%s|%s\n' "$2" "$USER_NAME" "$(date '+%Y-%m-%d')" "$(wc -c < "$UPL/$2" | tr -d ' ')" >> "$DIR/files.db"
+    log_event "UPLOAD $2 by $USER_NAME"
+    say "Shared as $2. Thanks!"
+  fi
+}
+
+# Receive a file over XMODEM or YMODEM into the uploads folder.
+upload_file() {
+  local name="" tmp f rc
+  pick_protocol recv || return
+  if [ "$PROTO" = x ]; then       # XMODEM does not send the name, YMODEM does
+    ask "File name (letters, digits, . _ -; 64 max): "; name=$REPLY_LINE
+    if ! valid_name "$name"; then say "That file name is not allowed."; pause; return; fi
+    if [ -e "$UPL/$name" ]; then say "A file with that name already exists."; pause; return; fi
+  fi
+
+  say "Start the upload (send) in your terminal now."
+  say "Press Ctrl-X a few times to cancel."
+  tmp=$(mktemp -d "$DIR/.upl.XXXXXX")
+  perl "$DIR/xfer.pl" recv "$TELNET" "$PROTO" "$tmp" "$(( MAX_UPLOAD_KB * 1024 ))"
+  rc=$?
+  SAW_CR=0; PENDING=0
+  say ""
+  case "$rc" in
+    0) if [ "$PROTO" = x ]; then
+         store_upload "$tmp/xmodem" "$name"
+       else
+         for f in "$tmp"/*; do
+           [ -f "$f" ] && store_upload "$f" "$(basename "$f")"
+         done
+       fi ;;
+    2) say "Too large. The limit is $MAX_UPLOAD_KB KB." ;;
+    *) say "Upload cancelled or failed. Nothing was saved." ;;
+  esac
+  rm -rf "$tmp"
   pause
 }
 
-get_file() {  # path: send the file as base64 so the caller can copy it down
-  local p=$1
-  say "--- BEGIN $(basename "$p") (base64) ---"
-  base64 < "$p" | while IFS= read -r l; do printf '%s\r\n' "$l"; done
-  say "--- END ---"
-  say "Copy the lines between BEGIN and END, then run: base64 -d  (macOS: base64 -D)"
+get_file() {  # path: send the file over XMODEM or YMODEM
+  local p=$1 rc
+  pick_protocol send || return
+  say "Start the download (receive) in your terminal now."
+  say "Press Ctrl-X a few times to cancel."
+  perl "$DIR/xfer.pl" send "$TELNET" "$PROTO" "$p"
+  rc=$?
+  SAW_CR=0; PENDING=0
+  say ""
+  if [ "$rc" -eq 0 ]; then
+    log_event "DOWNLOAD $(basename "$p") by $USER_NAME"
+    say "Transfer complete."
+  else
+    say "Download cancelled or failed."
+  fi
   pause
 }
 
@@ -730,7 +763,7 @@ session_main() {
 # ============================================================ server
 start_server() {
   local tool
-  for tool in ncat awk curl jq; do
+  for tool in ncat awk perl curl jq; do
     command -v "$tool" >/dev/null 2>&1 || {
       echo "Missing '$tool'. macOS: brew install nmap jq   |   Debian/Ubuntu: apt install ncat jq curl" >&2
       exit 1
@@ -740,6 +773,7 @@ start_server() {
   load_config
   [ -f "$DIR/basic.awk" ] || { echo "basic.awk must sit next to bbs.sh" >&2; exit 1; }
   [ "$FILES_ENABLED" = 1 ] && mkdir -p "$UPL"
+  [ -f "$DIR/xfer.pl" ] || { echo "xfer.pl must sit next to bbs.sh" >&2; exit 1; }
   echo "'$BBS_NAME' listening on port $PORT   (Ctrl-C to stop)"
   echo "Sysop bot: $BOT_USER, model $BOT_MODEL via $OLLAMA_URL"
   [ "$FILES_ENABLED" = 1 ] && echo "File sharing: $UPL (max $MAX_UPLOAD_KB KB)" || echo "File sharing: off"
