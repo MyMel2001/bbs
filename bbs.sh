@@ -46,9 +46,10 @@ show_file() {
 SAW_CR=0
 PENDING=0
 TELNET=0
+ECHO=1
 readline() {
   local r
-  r=$(perl "$DIR/xfer.pl" line "${IDLE_TIMEOUT:-900}" "$SAW_CR" "$PENDING") || return 1
+  r=$(perl "$DIR/xfer.pl" line "${IDLE_TIMEOUT:-900}" "$SAW_CR" "$PENDING" "$ECHO") || return 1
   SAW_CR=${r:0:1}
   [ "${r:1:1}" = 1 ] && TELNET=1
   PENDING=$((10#${r:2:3}))
@@ -58,11 +59,10 @@ ask() {
   printf '%s' "$1"
   readline || { log_event "DROP ${USER_NAME:-anon} ${NCAT_REMOTE_ADDR:-?}"; exit 0; }
 }
-ask_secret() {                         # ask the server to echo for us, so the client stays quiet
-  printf '\377\373\001'                # IAC WILL ECHO
-  printf '%s' "$1"
-  readline || exit 0
-  printf '\377\374\001\r\n'            # IAC WONT ECHO
+ask_secret() {                         # like ask, but what is typed is not echoed
+  ECHO=0
+  ask "$1"
+  ECHO=1
 }
 pause() { ask "[ press ENTER ]"; }
 
@@ -576,8 +576,7 @@ web_run() {
     HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null
   fi
 
-  # Back to line mode for the BBS menus: WONT SGA, WONT ECHO, DONT SGA
-  printf '\377\374\003\377\374\001\377\376\003'
+  # The BBS menus keep the server echoing, so nothing to switch back.
   clear_screen
 }
 
@@ -685,8 +684,9 @@ doors_menu() {
     c=$(lower "$REPLY_LINE")
     case "$c" in b|'') return ;; esac
     if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#files[@]}" ]; then
-      run_basic "${files[$((c - 1))]}" door
-      pause
+      # The last Enter ("END OF PROGRAM") is what ends the input loop.
+      ( while readline; do printf '%s\n' "$REPLY_LINE" 2>/dev/null || break; done ) |
+        run_basic "${files[$((c - 1))]}" door
     fi
   done
 }
@@ -750,6 +750,8 @@ session_main() {
   local n
   load_config
   USER_NAME=""
+  exec 3>&1                            # readline echoes here
+  printf '\377\373\001\377\373\003'      # IAC WILL ECHO, IAC WILL SGA
   log_event "CONNECT ${NCAT_REMOTE_ADDR:-unknown}"
   login_or_register || bye
   log_event "LOGIN $USER_NAME from ${NCAT_REMOTE_ADDR:-unknown}"

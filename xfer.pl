@@ -2,7 +2,7 @@
 # xfer.pl - telnet-aware line input and XMODEM / YMODEM file transfer for bbs.sh.
 # Talks to the caller on stdin/stdout. Uses core Perl only.
 #
-#   xfer.pl line TIMEOUT SKIP_LF PENDING     prints <skip_lf><saw_telnet><pending:3><text>
+#   xfer.pl line TIMEOUT SKIP_LF PENDING ECHO   prints <skip_lf><saw_telnet><pending:3><text>
 #   xfer.pl send TELNET x|k|y FILE
 #   xfer.pl recv TELNET x|y DIR MAX_BYTES    x saves DIR/xmodem, y saves DIR/<sent name>
 #
@@ -323,13 +323,16 @@ sub recv_ymodem {
 }
 
 # ---------------------------------------------------------------- line input
+# Echoes to fd 3 (stdout is captured by bbs.sh) unless ECHO is 0, for passwords.
 # A line ends at CR or LF. Telnet clients send CR LF or CR NUL; C64 terminals
 # often send CR alone. The LF or NUL after a CR is consumed right away, so that
 # doors (which read stdin themselves) don't see it. If it has not arrived yet,
 # SKIP_LF=1 drops it next time. Any other byte read while looking is handed back
 # as PENDING so it starts the next line.
 sub read_line {
-  my ($timeout, $skip, $pending) = @_;
+  my ($timeout, $skip, $pending, $echo) = @_;
+  open my $tty, '>&', 3 or exit 1;
+  my $say = sub { syswrite($tty, $_[0]) };
   my $line = '';
   my ($skip_next, $next) = (0, 0);
   while (1) {
@@ -344,9 +347,15 @@ sub read_line {
       last;
     }
     last if $b == 10;
-    if ($b == 8 || $b == 127 || $b == 20) { chop $line }   # 20 is the C64 DEL key
-    elsif ($b >= 32 && $b <= 126 && length $line < 2048) { $line .= chr $b }
+    if ($b == 8 || $b == 127 || $b == 20) {                 # 20 is the C64 DEL key
+      if (length $line) { chop $line; $say->("\b \b") if $echo }
+    }
+    elsif ($b >= 32 && $b <= 126 && length $line < 2048) {
+      $line .= chr $b;
+      $say->(chr $b) if $echo;
+    }
   }
+  $say->("\r\n");
   printf '%d%d%03d%s', $skip_next, $telnet, $next, $line;
   exit 0;
 }
