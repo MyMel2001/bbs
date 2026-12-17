@@ -30,15 +30,27 @@ telnet_strip() {
 
 
 # Print a text file with CRLF endings, substituting {BBS_NAME} {USER} {BOT}
+# Show a screen by base name (e.g. "welcome"). A PETSCII "$1.seq" file takes
+# priority over "$1.txt". .seq files are sent byte-for-byte (they are already CR
+# terminated); only the telnet IAC byte 0xFF is doubled so PETSCII's 0xFF
+# (pi) survives a telnet connection. Placeholders apply to .txt screens only.
 show_file() {
   local line
-  [ -f "$DIR/$1" ] || return 0
+  if [ -f "$DIR/$1.seq" ]; then
+    if [ "$TELNET" = 1 ]; then
+      perl -0777 -pe 's/\xFF/\xFF\xFF/g' "$DIR/$1.seq"
+    else
+      cat "$DIR/$1.seq"
+    fi
+    return 0
+  fi
+  [ -f "$DIR/$1.txt" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line//'{BBS_NAME}'/$BBS_NAME}
     line=${line//'{USER}'/$USER_NAME}
     line=${line//'{BOT}'/$BOT_USER}
     printf '%s\r\n' "$line"
-  done < "$DIR/$1"
+  done < "$DIR/$1.txt"
 }
 
 # Read one caller line into REPLY_LINE. xfer.pl accepts CR, LF, CR LF or CR NUL,
@@ -245,7 +257,7 @@ do_register() {
 login_or_register() {
   while :; do
     clear_screen
-    show_file login-screen.txt
+    show_file login-screen
     say ""
     say "   [L] Login      [R] Register      [Q] Disconnect"
     ask "Choice: "
@@ -259,7 +271,7 @@ login_or_register() {
 
 bye() {
   clear_screen
-  show_file goodbye.txt
+  show_file goodbye
   log_event "LOGOUT ${USER_NAME:-anon}"
   exit 0
 }
@@ -759,7 +771,7 @@ session_main() {
   login_or_register || bye
   log_event "LOGIN $USER_NAME from ${NCAT_REMOTE_ADDR:-unknown}"
   clear_screen
-  show_file welcome.txt
+  show_file welcome
   n=$(inbox_count)
   [ "$n" -gt 0 ] && say "*** $n new mention(s) waiting - press I in the menu ***"
   main_menu
