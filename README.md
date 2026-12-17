@@ -10,7 +10,7 @@ A telnet bulletin board for macOS and Linux, written in Bash and awk. It uses `n
 - **AI sysop bot:** mention the bot in a topic to chat with it. It runs on a local Ollama model, and its name and model are configurable.
 - **C64 BASIC doors:** run `.bas` programs from the `doors/` folder. The included doors are Hello, Guess the Number, ASCII Intruders, and Adventure 64.
 - **BASIC prompt:** a sandboxed C64 BASIC prompt for experimenting. Type `QUIT`, `EXIT`, or `BACK` to return to the menu.
-- **File sharing:** users can upload, download, and view files. Files move as base64 text, so binary files work over telnet. Sysops can turn the feature off.
+- **File sharing:** users can upload, download, and view files. Files move over the telnet connection with XMODEM or YMODEM. Sysops can turn the feature off.
 - **Customizable screens:** the login, welcome, and goodbye screens are plain text files you can edit.
 - **Sysops:** a list of sysop usernames in `ops.txt`, with a sysop menu and moderation tools.
 - **Auto-setup:** on first start, the server creates every file and folder it needs with sensible defaults.
@@ -22,6 +22,7 @@ The host must be running macOS or Linux.
 | Tool | Purpose | Required |
 |------|---------|----------|
 | `ncat` (from nmap) | Accepts telnet connections | Yes |
+| `perl` | Line input and file transfers | Yes (preinstalled on most systems) |
 | `awk` | Text processing and the BASIC interpreter | Yes (preinstalled on most systems) |
 | `curl` | Talks to Ollama | Yes |
 | `jq` | Builds and reads Ollama requests | Yes |
@@ -47,7 +48,7 @@ ollama pull sparksammy/samantha-4-combo:small
 
 ## Quick Start
 
-1. Put `bbs.sh` and `basic.awk` in the same folder.
+1. Put `bbs.sh`, `basic.awk` and `xfer.pl` in the same folder.
 2. Start the server from that folder:
 
    ```bash
@@ -71,6 +72,7 @@ Press `Ctrl-C` in the server terminal to stop the BBS.
 ```
 bbs.sh               server and session logic
 basic.awk            C64 BASIC interpreter (sandboxed)
+xfer.pl              line input and XMODEM/YMODEM transfers
 config.env           settings, read fresh for every caller
 login-screen.txt     shown before login
 welcome.txt          shown after login
@@ -156,16 +158,23 @@ The **[B] BASIC prompt** runs the same interpreter in an interactive mode. Enter
 
 The **[F] File sharing** menu is on by default. Users can:
 
-- **[U] Upload:** paste a file as base64 text. The server decodes it and stores it in the uploads folder. Users need a command-line tool to encode and decode, as explained on the upload screen:
-
-  ```bash
-  base64 < yourfile              # encode (macOS and Linux)
-  base64 -d < pasted.txt > out   # decode on Linux
-  base64 -D < pasted.txt > out   # decode on macOS
-  ```
-
-- **[G n] Get:** view a file as base64 text so it can be copied down.
+- **[U] Upload:** send a file with XMODEM, XMODEM-1K or YMODEM.
+- **[G n] Get:** receive a file with XMODEM, XMODEM-1K or YMODEM.
 - **[V n] View:** show a text file a page at a time, 20 lines per page.
+
+Pick the protocol in the BBS, then start the matching send or receive in your terminal program. Press `Ctrl-X` a few times to cancel.
+
+Your terminal program has to support these protocols. The plain `telnet` command does not. Options include:
+
+| Platform | Terminal programs |
+|----------|-------------------|
+| Commodore 64 | CCGMS and other terminals with XMODEM (Punter is not supported) |
+| Linux, macOS, Windows | SyncTERM |
+| Windows | Tera Term |
+
+- **YMODEM** keeps the file name and exact size, and can upload several files at once. Use it when you can.
+- **XMODEM** has no file size, so downloads may end with extra `^Z` padding bytes. On upload, the server removes trailing `^Z` bytes, including any that were really part of the file.
+- **ZMODEM** and **Punter** are not supported.
 
 Sysops can also delete any shared file with `X n`. Each upload is recorded in `files.db` with the uploader's name and date.
 
@@ -210,7 +219,7 @@ If Ollama is unreachable, the bot posts a short "brain is offline" message inste
 - **A door shows nothing or stops with an error:** check `logs/basic.err` for the interpreter's message.
 - **The AI bot says its brain is offline:** check that Ollama is running and that `OLLAMA_URL` and `BOT_MODEL` are correct.
 - **The screen staircases or looks garbled:** make sure your telnet client is set to standard line endings. Some clients need "new line" set to CR LF.
-- **Upload fails with "not valid base64":** the text was truncated or edited when pasted. Paste the whole output of `base64` as plain text, and end with a single `.` on its own line.
+- **A transfer never starts or fails:** check that the protocol in your terminal matches the one you picked in the BBS. Behind a WiFi modem, use the same telnet setting for the whole call.
 - **Changing `PORT` has no effect:** the port is read when the server starts, so restart `bbs.sh`.
 
 ## Limitations
