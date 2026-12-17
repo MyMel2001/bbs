@@ -3,6 +3,7 @@
 # Talks to the caller on stdin/stdout. Uses core Perl only.
 #
 #   xfer.pl line TIMEOUT SKIP_LF PENDING ECHO   prints <skip_lf><saw_telnet><pending:3><text>
+#   xfer.pl petscii                         stdin ASCII -> stdout PETSCII (NUL escapes a raw byte)
 #   xfer.pl keys SKIP_LF CMD...             runs CMD, feeding it the caller's keys
 #   xfer.pl send TELNET x|k|y FILE
 #   xfer.pl recv TELNET x|y DIR MAX_BYTES    x saves DIR/xmodem, y saves DIR/<sent name>
@@ -351,6 +352,8 @@ sub read_line {
     if ($b == 8 || $b == 127 || $b == 20) {                 # 20 is the C64 DEL key
       if (length $line) { chop $line; $say->("\b \b") if $echo }
     }
+    elsif ($ENV{PETSCII} && $b >= 65  && $b <= 90)  { $b += 32; $line .= chr $b; $say->(chr $b) if $echo }
+    elsif ($ENV{PETSCII} && $b >= 193 && $b <= 218) { $b -= 128; $line .= chr $b; $say->(chr $b) if $echo }
     elsif ($b >= 32 && $b <= 126 && length $line < 2048) {
       $line .= chr $b;
       $say->(chr $b) if $echo;
@@ -380,8 +383,46 @@ sub run_keys {
   exit 0;
 }
 
+# ---------------------------------------------------------------- petscii
+# PETSCII terminals show 0x41-0x5A as lowercase and 0xC1-0xDA as uppercase, the
+# reverse of ASCII. The BBS writes ASCII; this converts it. A NUL byte means the
+# next byte is already PETSCII (.seq screens) and passes through untouched.
+sub run_petscii {
+  my ($buf, $raw) = ('', 0);
+  while (1) {
+    my $n = sysread(STDIN, my $in, 4096);
+    last unless $n;
+    $buf .= $in;
+    $buf =~ s/\e\[2J\e\[H/\x93/g;            # clear screen
+    my $out = '';
+    my $hold = ($buf =~ /\e(\[(2J?(\e(\[H?)?)?)?)?\z/) ? $& : '';   # maybe a split clear
+    $buf = substr($buf, 0, length($buf) - length $hold);
+    for my $c (split //, $buf) {
+      my $b = ord $c;
+      if ($raw)         { $out .= $c eq "\xff" ? "\xff\xff" : $c; $raw = 0 }
+      elsif ($b == 0)   { $raw = 1 }
+      elsif ($b == 10)  { }                          # CR alone is a new line
+      elsif ($b == 0x93) { $out .= $c }              # clear screen, from above
+      elsif ($b == 8)   { $out .= "\x14" }          # backspace is DEL
+      elsif ($b >= 65 && $b <= 90)  { $out .= chr($b + 128) }
+      elsif ($b >= 97 && $b <= 122) { $out .= chr($b - 32) }
+      elsif ($b == 95)  { $out .= "\xa4" }          # underscore
+      elsif ($b < 128)  { $out .= $c }
+    }
+    $buf = $hold;
+    my $off = 0;
+    while ($off < length $out) {
+      my $w = syswrite(STDOUT, $out, length($out) - $off, $off);
+      exit 1 unless $w;
+      $off += $w;
+    }
+  }
+  exit 0;
+}
+
 # ---------------------------------------------------------------- main
 my $mode = shift @ARGV || '';
+if ($mode eq 'petscii') { run_petscii() }
 if ($mode eq 'line') { read_line(@ARGV) }
 if ($mode eq 'keys') { run_keys(@ARGV) }
 

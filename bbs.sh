@@ -30,18 +30,27 @@ telnet_strip() {
 
 
 # Print a text file with CRLF endings, substituting {BBS_NAME} {USER} {BOT}
+# PETSCII mode. Once a .seq screen is shown, everything else the BBS prints is
+# ASCII, which a PETSCII terminal shows garbled (wrong case, no clear-screen).
+# So stdout is piped through "xfer.pl petscii", which converts ASCII to PETSCII.
+# fd 4 is the untouched connection, used for raw bytes and file transfers.
+PETSCII=0
+petscii_on() {
+  [ "$PETSCII" = 1 ] && return 0
+  PETSCII=1
+  export PETSCII
+  exec 1> >(perl "$DIR/xfer.pl" petscii)
+  exec 3>&1                            # keep readline's echo in order, and converted
+}
+
 # Show a screen by base name (e.g. "welcome"). A PETSCII "$1.seq" file takes
-# priority over "$1.txt". .seq files are sent byte-for-byte (they are already CR
-# terminated); only the telnet IAC byte 0xFF is doubled so PETSCII's 0xFF
-# (pi) survives a telnet connection. Placeholders apply to .txt screens only.
+# priority over "$1.txt". .seq bytes reach the caller unchanged (they are already
+# CR terminated); placeholders apply to .txt screens only.
 show_file() {
   local line
   if [ -f "$DIR/$1.seq" ]; then
-    if [ "$TELNET" = 1 ]; then
-      perl -0777 -pe 's/\xFF/\xFF\xFF/g' "$DIR/$1.seq"
-    else
-      cat "$DIR/$1.seq"
-    fi
+    petscii_on
+    perl -0777 -e 'binmode STDOUT; print map { "\0" . $_ } split //, <>' "$DIR/$1.seq"
     return 0
   fi
   [ -f "$DIR/$1.txt" ] || return 0
@@ -273,6 +282,7 @@ bye() {
   clear_screen
   show_file goodbye
   log_event "LOGOUT ${USER_NAME:-anon}"
+  if [ "$PETSCII" = 1 ]; then exec 1>&- 3>&-; sleep 0.5; fi   # let the converter flush
   exit 0
 }
 
@@ -477,7 +487,7 @@ upload_file() {
   say "Start the upload (send) in your terminal now."
   say "Press Ctrl-X a few times to cancel."
   tmp=$(mktemp -d "$DIR/.upl.XXXXXX")
-  perl "$DIR/xfer.pl" recv "$TELNET" "$PROTO" "$tmp" "$(( MAX_UPLOAD_KB * 1024 ))"
+  perl "$DIR/xfer.pl" recv "$TELNET" "$PROTO" "$tmp" "$(( MAX_UPLOAD_KB * 1024 ))" >&4
   rc=$?
   SAW_CR=0; PENDING=0
   say ""
@@ -501,7 +511,7 @@ get_file() {  # path: send the file over XMODEM or YMODEM
   pick_protocol send || return
   say "Start the download (receive) in your terminal now."
   say "Press Ctrl-X a few times to cancel."
-  perl "$DIR/xfer.pl" send "$TELNET" "$PROTO" "$p"
+  perl "$DIR/xfer.pl" send "$TELNET" "$PROTO" "$p" >&4
   rc=$?
   SAW_CR=0; PENDING=0
   say ""
@@ -766,8 +776,10 @@ session_main() {
   load_config
   USER_NAME=""
   exec 3>&1                            # readline echoes here
+  exec 4>&1                            # the raw connection, for file transfers
   printf '\377\373\001\377\373\003'      # IAC WILL ECHO, IAC WILL SGA
   log_event "CONNECT ${NCAT_REMOTE_ADDR:-unknown}"
+  [ -f "$DIR/login-screen.seq" ] && petscii_on
   login_or_register || bye
   log_event "LOGIN $USER_NAME from ${NCAT_REMOTE_ADDR:-unknown}"
   clear_screen
