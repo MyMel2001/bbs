@@ -126,6 +126,8 @@ The three text files support these placeholders, which are replaced when the fil
 
 Edit `login-screen.txt`, `welcome.txt`, and `goodbye.txt` in any text editor. Keep lines under 80 characters so they fit on a standard terminal.
 
+**PETSCII art:** put a `.seq` sequence file next to a screen (`login-screen.seq`, `welcome.seq`, `goodbye.seq`) and it is shown instead of the `.txt` version. `.seq` files are sent byte-for-byte, so they are meant for PETSCII terminals (CCGMS, Novaterm and the like); placeholders are not replaced in them. Delete the `.seq` to go back to the `.txt` screen.
+
 ## Topics
 
 Topics are defined in `topics.txt`, one per line, in this format:
