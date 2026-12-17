@@ -571,11 +571,14 @@ web_run() {
   printf '\377\373\003\377\373\001\377\375\003'
 
   if [ "$(uname -s)" = Darwin ]; then
-    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -q /dev/null w3m -cols 40 "$url"
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 perl "$DIR/xfer.pl" keys "$SAW_CR" \
+      script -q /dev/null w3m -cols 40 "$url"
   else
-    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 script -qc "w3m -cols 40 $q" /dev/null
+    HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 perl "$DIR/xfer.pl" keys "$SAW_CR" \
+      script -qc "w3m -cols 40 $q" /dev/null
   fi
 
+  SAW_CR=0; PENDING=0
   # The BBS menus keep the server echoing, so nothing to switch back.
   clear_screen
 }

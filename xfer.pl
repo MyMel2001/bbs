@@ -3,6 +3,7 @@
 # Talks to the caller on stdin/stdout. Uses core Perl only.
 #
 #   xfer.pl line TIMEOUT SKIP_LF PENDING ECHO   prints <skip_lf><saw_telnet><pending:3><text>
+#   xfer.pl keys SKIP_LF CMD...             runs CMD, feeding it the caller's keys
 #   xfer.pl send TELNET x|k|y FILE
 #   xfer.pl recv TELNET x|y DIR MAX_BYTES    x saves DIR/xmodem, y saves DIR/<sent name>
 #
@@ -360,9 +361,29 @@ sub read_line {
   exit 0;
 }
 
+# ---------------------------------------------------------------- full screen
+# For programs that read single keys (w3m). Enter arrives as CR LF or CR NUL,
+# but the program must see only the CR, or the extra byte acts as a second key.
+sub run_keys {
+  my ($skip, @cmd) = @_;
+  local $SIG{PIPE} = 'DEFAULT';
+  my $pid = open(my $in, '|-', @cmd) or exit 1;
+  $SIG{PIPE} = 'IGNORE';
+  my $after_cr = $skip;
+  until (waitpid($pid, 1) == $pid) {           # 1 = WNOHANG
+    my $b = get_byte(0.1, 1);
+    next unless defined $b;
+    my $extra = $after_cr && ($b == 10 || $b == 0);
+    $after_cr = ($b == 13);
+    syswrite($in, chr $b) unless $extra;
+  }
+  exit 0;
+}
+
 # ---------------------------------------------------------------- main
 my $mode = shift @ARGV || '';
 if ($mode eq 'line') { read_line(@ARGV) }
+if ($mode eq 'keys') { run_keys(@ARGV) }
 
 $telnet = shift @ARGV;
 my $proto = shift @ARGV;
