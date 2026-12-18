@@ -378,41 +378,115 @@ sub run_keys {
     next unless defined $b;
     my $extra = $after_cr && ($b == 10 || $b == 0);
     $after_cr = ($b == 13);
-    syswrite($in, chr $b) unless $extra;
+    next if $extra;
+    if ($ENV{PETSCII}) {                       # PETSCII keys -> what w3m expects
+      my %k = (0x11 => "\e[B", 0x91 => "\e[A", 0x1d => "\e[C", 0x9d => "\e[D", 0x14 => "\x08");
+      if (exists $k{$b})                { syswrite($in, $k{$b}); next }
+      if ($b >= 65  && $b <= 90)        { $b += 32 }
+      elsif ($b >= 193 && $b <= 218)    { $b -= 128 }
+      elsif ($b >= 128)                 { next }
+    }
+    syswrite($in, chr $b);
   }
   exit 0;
 }
 
 # ---------------------------------------------------------------- petscii
-# The BBS writes ASCII; this converts it. In the upper/graphics charset (needed for
-# most PETSCII art) letters of either case are 0x41-0x5A, so text is all capitals.
-# In the mixed-case charset (PETSCII_CASE=mixed) 0x41-0x5A is lowercase and
-# 0xC1-0xDA is uppercase. A NUL byte means the
-# next byte is already PETSCII (.seq screens) and passes through untouched.
+# Converts the BBS's ASCII / VT100 output to PETSCII for a 40x25 terminal.
+#  - Letters: in the upper/graphics charset (needed for most PETSCII art) either
+#    case is 0x41-0x5A, so text is all capitals. With PETSCII_CASE=mixed, lowercase
+#    is 0x41-0x5A and uppercase 0xC1-0xDA (and a clear also selects that charset).
+#  - A NUL byte means the next byte is already PETSCII (.seq screens): passed as is.
+#  - VT100 (w3m): cursor addressing becomes home + cursor keys, erase becomes
+#    spaces, reverse video maps to RVS on/off, other sequences are dropped. The
+#    cursor position is tracked so absolute moves and erases work.
 sub run_petscii {
-  my ($buf, $raw) = ('', 0);
-  my $mixed = (($ENV{PETSCII_CASE} || '') eq 'mixed');   # else upper/graphics charset
+  my $mixed = (($ENV{PETSCII_CASE} || '') eq 'mixed');
+  my ($W, $H) = (40, 25);
+  my ($row, $col) = (0, 0);
+  my ($st, $seq, $raw) = (0, '', 0);     # st: 0 text, 1 after ESC, 2 CSI, 3 ESC ( x, 4 OSC
+  my $out;
+  my $goto = sub {                       # absolute move, 0-based
+    my ($r, $c) = @_;
+    $r = 0 if $r < 0; $r = $H - 1 if $r > $H - 1;
+    $c = 0 if $c < 0; $c = $W - 1 if $c > $W - 1;
+    ($row, $col) = ($r, $c);
+    $out .= "\x13" . ("\x11" x $r) . ("\x1d" x $c);
+  };
+  my $spaces = sub { $out .= ' ' x $_[0] };
+  my $csi = sub {
+    my ($p, $f) = @_;                    # parameter string, final byte
+    my @n = map { $_ eq '' ? 0 : $_ } split /;/, $p, -1;
+    my $a = $n[0] || 0;
+    my $one = $a || 1;
+    if    ($f eq 'H' || $f eq 'f') { $goto->(($n[0] || 1) - 1, (($n[1] // 0) || 1) - 1) }
+    elsif ($f eq 'A') { $goto->($row - $one, $col) }
+    elsif ($f eq 'B') { $goto->($row + $one, $col) }
+    elsif ($f eq 'C') { $goto->($row, $col + $one) }
+    elsif ($f eq 'D') { $goto->($row, $col - $one) }
+    elsif ($f eq 'G') { $goto->($row, $one - 1) }
+    elsif ($f eq 'd') { $goto->($one - 1, $col) }
+    elsif ($f eq 'J') {
+      if ($a == 2) { $out .= "\x93" . ($mixed ? "\x0e" : ''); ($row, $col) = (0, 0) }
+      elsif ($a == 0) {
+        my ($r, $c) = ($row, $col);
+        $spaces->($W - $c); $spaces->($W) for $r + 1 .. $H - 2;
+        $goto->($r, $c);
+      }
+    }
+    elsif ($f eq 'K') {
+      my ($r, $c) = ($row, $col);
+      if ($a == 0) { $spaces->($W - $c - 1); $out .= ' ' if $c < $W - 1 || $r < $H - 1 }
+      elsif ($a == 2) { $goto->($r, 0); $spaces->($W - 1) }
+      $goto->($r, $c);
+    }
+    elsif ($f eq 'X') { my ($r, $c) = ($row, $col); $spaces->($one); $goto->($r, $c) }
+    elsif ($f eq 'm') {
+      my $rev;
+      for my $v (@n ? @n : (0)) { $rev = 1 if $v == 7; $rev = 0 if $v == 0 || $v == 27 }
+      $out .= defined $rev ? ($rev ? "\x12" : "\x92") : '';
+    }
+    # everything else (modes, scroll regions, insert/delete line, ...) is dropped
+  };
   while (1) {
     my $n = sysread(STDIN, my $in, 4096);
     last unless $n;
-    $buf .= $in;
-    $buf =~ s/\e\[2J\e\[H/$mixed ? "\x93\x0e" : "\x93"/ge;   # clear screen (0x0E: lowercase charset)
-    my $out = '';
-    my $hold = ($buf =~ /\e(\[(2J?(\e(\[H?)?)?)?)?\z/) ? $& : '';   # maybe a split clear
-    $buf = substr($buf, 0, length($buf) - length $hold);
-    for my $c (split //, $buf) {
+    $out = '';
+    for my $c (split //, $in) {
       my $b = ord $c;
-      if ($raw)         { $out .= $c eq "\xff" ? "\xff\xff" : $c; $raw = 0 }
-      elsif ($b == 0)   { $raw = 1 }
-      elsif ($b == 10)  { }                          # CR alone is a new line
-      elsif ($b == 0x93) { $out .= $c }              # clear screen, from above
-      elsif ($b == 8)   { $out .= "\x14" }          # backspace is DEL
-      elsif ($b >= 65 && $b <= 90)  { $out .= $mixed ? chr($b + 128) : $c }
-      elsif ($b >= 97 && $b <= 122) { $out .= chr($b - 32) }
-      elsif ($b == 95)  { $out .= "\xa4" }          # underscore
-      elsif ($b < 128)  { $out .= $c }
+      if ($raw) { $out .= $c eq "\xff" ? "\xff\xff" : $c; $raw = 0; next }
+      if ($st == 1) {
+        if    ($c eq '[') { $st = 2; $seq = '' }
+        elsif ($c eq '(' || $c eq ')') { $st = 3 }
+        elsif ($c eq ']') { $st = 4 }
+        else  { $st = 0 }                # ESC 7, ESC 8, ESC =, ...: ignored
+        next;
+      }
+      if ($st == 2) {
+        if ($b >= 0x40 && $b <= 0x7e) { $csi->($seq =~ s/^[?>]//r, $c); $st = 0 }
+        elsif ($b == 0x1b) { $st = 1 }
+        else { $seq .= $c }
+        next;
+      }
+      if ($st == 3) { $st = 0; next }
+      if ($st == 4) { $st = 0 if $b == 7; next }
+      if    ($b == 0)    { $raw = 1 }
+      elsif ($b == 0x1b) { $st = 1 }
+      elsif ($b == 0x0e || $b == 0x0f) { }       # SO / SI (line drawing): ignore
+      elsif ($b == 13)   { $out .= "\r"; ($row, $col) = (($row < $H - 1 ? $row + 1 : $row), 0) }
+      elsif ($b == 10)   { }                     # CR alone is a new line
+      elsif ($b == 0x93) { $out .= $c; ($row, $col) = (0, 0) }
+      elsif ($b == 8)    { $out .= "\x14"; $col-- if $col > 0 }
+      elsif ($b == 9)    { my $t = 8 - $col % 8; $spaces->($t); $col += $t }
+      elsif ($b >= 32 && $b < 127) {
+        if    ($b >= 65 && $b <= 90)  { $out .= $mixed ? chr($b + 128) : $c }
+        elsif ($b >= 97 && $b <= 122) { $out .= chr($b - 32) }
+        elsif ($b == 95)              { $out .= "\xa4" }
+        else                          { $out .= $c }
+        if (++$col >= $W) { $col = 0; $row++ if $row < $H - 1 }
+      }
+      elsif ($b < 32 || $b == 127) { }           # other control bytes
     }
-    $buf = $hold;
     my $off = 0;
     while ($off < length $out) {
       my $w = syswrite(STDOUT, $out, length($out) - $off, $off);
