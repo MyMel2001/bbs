@@ -397,28 +397,102 @@ sub run_keys {
 #    case is 0x41-0x5A, so text is all capitals. With PETSCII_CASE=mixed, lowercase
 #    is 0x41-0x5A and uppercase 0xC1-0xDA (and a clear also selects that charset).
 #  - A NUL byte means the next byte is already PETSCII (.seq screens): passed as is.
-#  - VT100 (w3m): cursor addressing becomes home + cursor keys, erase becomes
-#    spaces, reverse video maps to RVS on/off, other sequences are dropped. The
-#    cursor position is tracked so absolute moves and erases work.
+#  - ESC[?9001h / ESC[?9001l (sent by bbs.sh around w3m) switch "terminal mode" on
+#    and off. In terminal mode the filter behaves like a VT100: it keeps a model of
+#    the 40x25 screen, and cursor addressing, erases, scroll regions, line and
+#    character insert/delete, index/reverse index and reverse video are translated
+#    (scrolling and inserts are done by redrawing the affected rows). Outside it, CR
+#    is a newline and LF is ignored, as the BBS prints CR LF.
 sub run_petscii {
   my $mixed = (($ENV{PETSCII_CASE} || '') eq 'mixed');
   my ($W, $H) = (40, 25);
-  my ($row, $col) = (0, 0);
-  my ($st, $seq, $raw) = (0, '', 0);     # st: 0 text, 1 after ESC, 2 CSI, 3 ESC ( x, 4 OSC
-  my $out;
-  my $goto = sub {                       # absolute move, 0-based
-    my ($r, $c) = @_;
-    $r = 0 if $r < 0; $r = $H - 1 if $r > $H - 1;
-    $c = 0 if $c < 0; $c = $W - 1 if $c > $W - 1;
-    ($row, $col) = ($r, $c);
-    $out .= "\x13" . ("\x11" x $r) . ("\x1d" x $c);
+  my ($row, $col, $pend) = (0, 0, 0);    # cursor; $pend: wrapped after the last column
+  my ($rev, $crev) = (0, 0);             # wanted / actual reverse video
+  my ($top, $bot) = (0, $H - 1);         # scroll region
+  my ($vt, $cr, $saved) = (0, 0, undef);
+  my ($st, $seq, $raw) = (0, '', 0);     # st: 0 text, 1 ESC, 2 CSI, 3 ESC ( x, 4 OSC
+  my (@ch, @at);                         # the screen model
+  my $out = '';
+  my $blank = sub { $ch[$_[0]] = [(' ') x $W]; $at[$_[0]] = [(0) x $W] };
+  $blank->($_) for 0 .. $H - 1;
+
+  my $clamp = sub { my ($v, $lo, $hi) = @_; $v < $lo ? $lo : $v > $hi ? $hi : $v };
+  my $setrev = sub {
+    my $w = shift;
+    return if $w == $crev;
+    $out .= $w ? "\x12" : "\x92"; $crev = $w;
   };
-  my $spaces = sub { $out .= ' ' x $_[0] };
+  my $conv = sub {
+    my $b = ord $_[0];
+    return $b >= 65 && $b <= 90 ? ($mixed ? chr($b + 128) : $_[0])
+         : $b >= 97 && $b <= 122 ? chr($b - 32)
+         : $b == 95 ? "\xa4" : $_[0];
+  };
+  my $goto = sub {                       # absolute move, always from home
+    ($row, $col) = ($clamp->($_[0], 0, $H - 1), $clamp->($_[1], 0, $W - 1));
+    $pend = 0;
+    $out .= "\x13" . ("\x11" x $row) . ("\x1d" x $col);
+  };
+  my $draw = sub {                       # redraw row $r, columns $c1..$c2, then go back
+    my ($r, $c1, $c2) = @_;
+    my ($or, $oc, $orev) = ($row, $col, $rev);
+    $c2 = $W - 2 if $r == $H - 1 && $c2 > $W - 2;       # never write the corner
+    return if $c2 < $c1;
+    $goto->($r, $c1);
+    for my $c ($c1 .. $c2) { $setrev->($at[$r][$c]); $out .= $conv->($ch[$r][$c]) }
+    $setrev->(0);
+    $goto->($or, $oc);
+    $rev = $orev; $setrev->($rev);
+  };
+  my $fill = sub {                       # blank cells r,c1..c2 and redraw them
+    my ($r, $c1, $c2) = @_;
+    for my $c ($c1 .. $c2) { $ch[$r][$c] = ' '; $at[$r][$c] = 0 }
+    $draw->($r, $c1, $c2);
+  };
+  my $scroll = sub {                     # dir > 0: content moves up. region t..b, n lines
+    my ($t, $b, $n, $dir, $redraw) = @_;
+    $n = $b - $t + 1 if $n > $b - $t + 1;
+    for (1 .. $n) {
+      if ($dir > 0) { splice(@ch, $t, 1); splice(@at, $t, 1); splice(@ch, $b, 0, undef); splice(@at, $b, 0, undef); $blank->($b) }
+      else          { splice(@ch, $b, 1); splice(@at, $b, 1); splice(@ch, $t, 0, undef); splice(@at, $t, 0, undef); $blank->($t) }
+    }
+    if ($redraw) { $draw->($_, 0, $W - 1) for $t .. $b }
+  };
+  my $clear = sub {
+    $blank->($_) for 0 .. $H - 1;
+    $out .= "\x93" . ($mixed ? "\x0e" : '');
+    ($row, $col, $pend, $crev) = (0, 0, 0, 0);
+    $setrev->($rev);
+  };
+  my $newline = sub {                    # line feed in terminal mode (column kept)
+    if ($row == $bot) { $scroll->($top, $bot, 1, 1, 1); $goto->($row, $col) }
+    elsif ($row < $H - 1) { $goto->($row + 1, $col) }
+  };
+  my $put = sub {
+    my $c = shift;
+    if ($pend) {                         # the C64 has already wrapped
+      $pend = 0; $col = 0;
+      if ($row == $bot && $vt) { $scroll->($top, $bot, 1, 1, 1); $goto->($row, 0) } elsif ($row < $H - 1) { $row++ }
+    }
+    $ch[$row][$col] = $c; $at[$row][$col] = $rev;
+    $setrev->($rev);
+    $out .= $conv->($c);
+    if (++$col >= $W) { $col = $W - 1; $pend = 1 }
+  };
   my $csi = sub {
-    my ($p, $f) = @_;                    # parameter string, final byte
+    my ($p, $f, $priv) = @_;
     my @n = map { $_ eq '' ? 0 : $_ } split /;/, $p, -1;
     my $a = $n[0] || 0;
     my $one = $a || 1;
+    if ($priv) {
+      if ($p eq '9001') {
+        $vt = ($f eq 'h') ? 1 : 0;
+        ($top, $bot) = (0, $vt ? $H - 2 : $H - 1);
+        ($rev, $crev, $saved) = (0, 0, undef);
+        $clear->();
+      }
+      return;                            # other private modes are dropped
+    }
     if    ($f eq 'H' || $f eq 'f') { $goto->(($n[0] || 1) - 1, (($n[1] // 0) || 1) - 1) }
     elsif ($f eq 'A') { $goto->($row - $one, $col) }
     elsif ($f eq 'B') { $goto->($row + $one, $col) }
@@ -427,26 +501,43 @@ sub run_petscii {
     elsif ($f eq 'G') { $goto->($row, $one - 1) }
     elsif ($f eq 'd') { $goto->($one - 1, $col) }
     elsif ($f eq 'J') {
-      if ($a == 2) { $out .= "\x93" . ($mixed ? "\x0e" : ''); ($row, $col) = (0, 0) }
-      elsif ($a == 0) {
-        my ($r, $c) = ($row, $col);
-        $spaces->($W - $c); $spaces->($W) for $r + 1 .. $H - 2;
-        $goto->($r, $c);
-      }
+      if ($a == 2) { $clear->() }
+      elsif ($a == 0) { $fill->($row, $col, $W - 1); $fill->($_, 0, $W - 1) for $row + 1 .. $H - 1 }
+      elsif ($a == 1) { $fill->($_, 0, $W - 1) for 0 .. $row - 1; $fill->($row, 0, $col) }
     }
     elsif ($f eq 'K') {
-      my ($r, $c) = ($row, $col);
-      if ($a == 0) { $spaces->($W - $c - 1); $out .= ' ' if $c < $W - 1 || $r < $H - 1 }
-      elsif ($a == 2) { $goto->($r, 0); $spaces->($W - 1) }
-      $goto->($r, $c);
+      if    ($a == 0) { $fill->($row, $col, $W - 1) }
+      elsif ($a == 1) { $fill->($row, 0, $col) }
+      else            { $fill->($row, 0, $W - 1) }
     }
-    elsif ($f eq 'X') { my ($r, $c) = ($row, $col); $spaces->($one); $goto->($r, $c) }
+    elsif ($f eq 'X') { $fill->($row, $col, $clamp->($col + $one - 1, 0, $W - 1)) }
+    elsif ($f eq '@') {
+      my $k = $clamp->($one, 0, $W - $col);
+      splice(@{$ch[$row]}, $W - $k, $k); splice(@{$at[$row]}, $W - $k, $k);
+      splice(@{$ch[$row]}, $col, 0, (' ') x $k); splice(@{$at[$row]}, $col, 0, (0) x $k);
+      $draw->($row, $col, $W - 1);
+    }
+    elsif ($f eq 'P') {
+      my $k = $clamp->($one, 0, $W - $col);
+      splice(@{$ch[$row]}, $col, $k); splice(@{$at[$row]}, $col, $k);
+      push @{$ch[$row]}, (' ') x $k; push @{$at[$row]}, (0) x $k;
+      $draw->($row, $col, $W - 1);
+    }
+    elsif ($f eq 'L') { $scroll->($row, $bot, $one, -1, 1) if $row >= $top && $row <= $bot; $goto->($row, 0) }
+    elsif ($f eq 'M') { $scroll->($row, $bot, $one, 1, 1)  if $row >= $top && $row <= $bot; $goto->($row, 0) }
+    elsif ($f eq 'S') { $scroll->($top, $bot, $one, 1, 1) }
+    elsif ($f eq 'T') { $scroll->($top, $bot, $one, -1, 1) }
+    elsif ($f eq 'r') {
+      my ($t, $b) = (($n[0] || 1) - 1, (($n[1] // 0) || $H - ($vt ? 1 : 0)) - 1);
+      ($top, $bot) = ($clamp->($t, 0, $H - 1), $clamp->($b, 0, $H - 1));
+      ($top, $bot) = (0, $H - 1) if $top >= $bot;
+      $goto->(0, 0);
+    }
     elsif ($f eq 'm') {
-      my $rev;
       for my $v (@n ? @n : (0)) { $rev = 1 if $v == 7; $rev = 0 if $v == 0 || $v == 27 }
-      $out .= defined $rev ? ($rev ? "\x12" : "\x92") : '';
+      $setrev->($rev);
     }
-    # everything else (modes, scroll regions, insert/delete line, ...) is dropped
+    # everything else is dropped
   };
   while (1) {
     my $n = sysread(STDIN, my $in, 4096);
@@ -456,36 +547,45 @@ sub run_petscii {
       my $b = ord $c;
       if ($raw) { $out .= $c eq "\xff" ? "\xff\xff" : $c; $raw = 0; next }
       if ($st == 1) {
+        $st = 0;
         if    ($c eq '[') { $st = 2; $seq = '' }
         elsif ($c eq '(' || $c eq ')') { $st = 3 }
         elsif ($c eq ']') { $st = 4 }
-        else  { $st = 0 }                # ESC 7, ESC 8, ESC =, ...: ignored
+        elsif ($c eq 'D') { $newline->() }
+        elsif ($c eq 'E') { $newline->(); $goto->($row, 0) }
+        elsif ($c eq 'M') { if ($row == $top) { $scroll->($top, $bot, 1, -1, 1); $goto->($row, $col) } else { $goto->($row - 1, $col) } }
+        elsif ($c eq '7') { $saved = [$row, $col, $rev] }
+        elsif ($c eq '8') { if ($saved) { $rev = $saved->[2]; $goto->($saved->[0], $saved->[1]); $setrev->($rev) } }
+        elsif ($c eq 'c') { $clear->() }
         next;
       }
       if ($st == 2) {
-        if ($b >= 0x40 && $b <= 0x7e) { $csi->($seq =~ s/^[?>]//r, $c); $st = 0 }
+        if ($b >= 0x40 && $b <= 0x7e) { my $p = $seq; my $priv = ($p =~ s/^[?>]//); $csi->($p, $c, $priv); $st = 0 }
         elsif ($b == 0x1b) { $st = 1 }
         else { $seq .= $c }
         next;
       }
       if ($st == 3) { $st = 0; next }
       if ($st == 4) { $st = 0 if $b == 7; next }
+      if ($cr) {                         # a CR is waiting (terminal mode)
+        $cr = 0;
+        if ($b == 10) { $newline->(); $goto->($row, 0); next }
+        $goto->($row, 0);
+      }
       if    ($b == 0)    { $raw = 1 }
       elsif ($b == 0x1b) { $st = 1 }
-      elsif ($b == 0x0e || $b == 0x0f) { }       # SO / SI (line drawing): ignore
-      elsif ($b == 13)   { $out .= "\r"; ($row, $col) = (($row < $H - 1 ? $row + 1 : $row), 0) }
-      elsif ($b == 10)   { }                     # CR alone is a new line
-      elsif ($b == 0x93) { $out .= $c; ($row, $col) = (0, 0) }
-      elsif ($b == 8)    { $out .= "\x14"; $col-- if $col > 0 }
-      elsif ($b == 9)    { my $t = 8 - $col % 8; $spaces->($t); $col += $t }
-      elsif ($b >= 32 && $b < 127) {
-        if    ($b >= 65 && $b <= 90)  { $out .= $mixed ? chr($b + 128) : $c }
-        elsif ($b >= 97 && $b <= 122) { $out .= chr($b - 32) }
-        elsif ($b == 95)              { $out .= "\xa4" }
-        else                          { $out .= $c }
-        if (++$col >= $W) { $col = 0; $row++ if $row < $H - 1 }
+      elsif ($b == 13) {
+        if ($vt) { $cr = 1 }
+        else {
+          $out .= "\r"; $crev = 0; ($col, $pend) = (0, 0);
+          if ($row < $H - 1) { $row++ } else { $scroll->(0, $H - 1, 1, 1, 0) }
+        }
       }
-      elsif ($b < 32 || $b == 127) { }           # other control bytes
+      elsif ($b == 10)   { $newline->() if $vt }
+      elsif ($b == 0x93) { $out .= $c; ($row, $col, $pend, $crev) = (0, 0, 0, 0) }
+      elsif ($b == 8)    { if ($col > 0) { $pend ? ($pend = 0) : $goto->($row, $col - 1) } }
+      elsif ($b == 9)    { $put->(' ') for 1 .. (8 - $col % 8) }
+      elsif ($b >= 32 && $b < 127) { $put->($c) }
     }
     my $off = 0;
     while ($off < length $out) {

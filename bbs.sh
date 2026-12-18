@@ -591,8 +591,9 @@ web_run() {
 
   # PETSCII terminals are 40x25: give w3m a matching pty (one row spare, so the
   # bottom-right cell is never written and the C64 screen never scrolls).
+  [ "$PETSCII" = 1 ] && printf '\033[?9001h'     # converter into terminal (VT100) mode
   local sz=""
-  [ "$PETSCII" = 1 ] && sz="stty rows 24 cols 40; "
+  [ "$PETSCII" = 1 ] && sz="stty rows 24 cols 40 -onlcr; "
   if [ "$(uname -s)" = Darwin ]; then
     HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 perl "$DIR/xfer.pl" keys "$SAW_CR" \
       script -q /dev/null sh -c "${sz}"'exec w3m -cols 40 "$1"' sh "$url"
@@ -601,6 +602,7 @@ web_run() {
       script -qc "${sz}exec w3m -cols 40 $q" /dev/null
   fi
 
+  [ "$PETSCII" = 1 ] && printf '\033[?9001l'     # converter back to plain BBS text
   SAW_CR=0; PENDING=0
   # The BBS menus keep the server echoing, so nothing to switch back.
   clear_screen
