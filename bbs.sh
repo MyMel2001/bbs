@@ -30,18 +30,12 @@ telnet_strip() {
 
 
 # Print a text file with CRLF endings, substituting {BBS_NAME} {USER} {BOT}
-# PETSCII mode. Once a .seq screen is shown, everything else the BBS prints is
-# ASCII, which a PETSCII terminal shows garbled (wrong case, no clear-screen).
-# So stdout is piped through "xfer.pl petscii", which converts ASCII to PETSCII.
-# fd 4 is the untouched connection, used for raw bytes and file transfers.
-PETSCII=0
-petscii_on() {
-  [ "$PETSCII" = 1 ] && return 0
-  PETSCII=1
-  export PETSCII
-  exec 1> >(perl "$DIR/xfer.pl" petscii)
-  exec 3>&1                            # keep readline's echo in order, and converted
-}
+# PETSCII mode. When a .seq screen exists, the session runs as
+#   bash bbs.sh session-petscii | perl xfer.pl petscii
+# so everything the BBS prints (ASCII, which a PETSCII terminal shows garbled) is
+# converted to PETSCII on the way out. fd 4 is the untouched connection, used for
+# the telnet handshake and file transfers. .seq screens skip the conversion.
+PETSCII=${PETSCII:-0}
 
 # Show a screen by base name (e.g. "welcome"). A PETSCII "$1.seq" file takes
 # priority over "$1.txt". .seq bytes reach the caller unchanged (they are already
@@ -49,8 +43,11 @@ petscii_on() {
 show_file() {
   local line
   if [ -f "$DIR/$1.seq" ]; then
-    petscii_on
-    perl -0777 -e 'binmode STDOUT; print map { "\0" . $_ } split //, <>' "$DIR/$1.seq"
+    if [ "$PETSCII" = 1 ]; then      # NUL tells the converter "next byte is raw"
+      perl -0777 -e 'binmode STDOUT; print map { "\0" . $_ } split //, <>' "$DIR/$1.seq"
+    else
+      cat "$DIR/$1.seq"
+    fi
     return 0
   fi
   [ -f "$DIR/$1.txt" ] || return 0
@@ -282,7 +279,6 @@ bye() {
   clear_screen
   show_file goodbye
   log_event "LOGOUT ${USER_NAME:-anon}"
-  if [ "$PETSCII" = 1 ]; then exec 1>&- 3>&-; sleep 0.5; fi   # let the converter flush
   exit 0
 }
 
@@ -590,7 +586,7 @@ web_run() {
   q=$(printf '%q' "$url")
 
   # Ask the client for character-at-a-time mode: WILL SGA, WILL ECHO, DO SGA
-  printf '\377\373\003\377\373\001\377\375\003'
+  printf '\377\373\003\377\373\001\377\375\003' >&4
 
   if [ "$(uname -s)" = Darwin ]; then
     HOME="$DIR/web/jar/$USER_NAME" TERM=vt100 perl "$DIR/xfer.pl" keys "$SAW_CR" \
@@ -776,10 +772,9 @@ session_main() {
   load_config
   USER_NAME=""
   exec 3>&1                            # readline echoes here
-  exec 4>&1                            # the raw connection, for file transfers
-  printf '\377\373\001\377\373\003'      # IAC WILL ECHO, IAC WILL SGA
+  if [ "$PETSCII" != 1 ]; then exec 4>&1; fi   # (already set up by the petscii wrapper)
+  printf '\377\373\001\377\373\003' >&4    # IAC WILL ECHO, IAC WILL SGA
   log_event "CONNECT ${NCAT_REMOTE_ADDR:-unknown}"
-  [ -f "$DIR/login-screen.seq" ] && petscii_on
   login_or_register || bye
   log_event "LOGIN $USER_NAME from ${NCAT_REMOTE_ADDR:-unknown}"
   clear_screen
@@ -815,6 +810,14 @@ start_server() {
 
 case "${1:-start}" in
   start)   start_server ;;
-  session) session_main ;;
+  session)
+    if [ -f "$DIR/login-screen.seq" ] || [ -f "$DIR/welcome.seq" ] || [ -f "$DIR/goodbye.seq" ]; then
+      exec 4>&1
+      export PETSCII=1
+      "$BASH" "$DIR/bbs.sh" session-petscii | BBS_DIR="$DIR" perl "$DIR/xfer.pl" petscii
+    else
+      session_main
+    fi ;;
+  session-petscii) session_main ;;
   *)       echo "usage: bash bbs.sh [start]" >&2; exit 1 ;;
 esac

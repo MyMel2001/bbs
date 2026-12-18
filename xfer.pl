@@ -413,6 +413,17 @@ sub run_petscii {
     my $off = 0;
     while ($off < length $out) {
       my $w = syswrite(STDOUT, $out, length($out) - $off, $off);
+      if (!defined $w) {
+        if ($!{EAGAIN} || $!{EINTR}) {           # socket was set non-blocking: wait
+          my $bits = ''; vec($bits, fileno(STDOUT), 1) = 1;
+          select(undef, $bits, undef, 1);
+          next;
+        }
+        if (open my $log, '>>', ($ENV{BBS_DIR} || '.') . '/logs/petscii.log') {
+          print $log scalar(localtime), " write failed: $!\n";
+        }
+        exit 1;
+      }
       exit 1 unless $w;
       $off += $w;
     }
