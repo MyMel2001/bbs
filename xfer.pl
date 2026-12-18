@@ -396,7 +396,7 @@ sub run_petscii {
     my $n = sysread(STDIN, my $in, 4096);
     last unless $n;
     $buf .= $in;
-    $buf =~ s/\e\[2J\e\[H/\x93/g;            # clear screen
+    $buf =~ s/\e\[2J\e\[H/$mixed ? "\x93\x0e" : "\x93"/ge;   # clear screen (0x0E: lowercase charset)
     my $out = '';
     my $hold = ($buf =~ /\e(\[(2J?(\e(\[H?)?)?)?)?\z/) ? $& : '';   # maybe a split clear
     $buf = substr($buf, 0, length($buf) - length $hold);

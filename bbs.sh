@@ -579,11 +579,65 @@ user_home() {  # the caller's own homepage, or the sysop's default
   printf '%s' "$WEB_HOME"
 }
 
+# Page browser for PETSCII callers. w3m's full-screen VT100 output means nothing to
+# a PETSCII terminal, so use w3m -dump (plain text, numbered links) and page it by hand.
+web_text_fetch() {   # url file -> page text in file; sets WT_TOTAL
+  local url=$1 f=$2 n
+  HOME="$DIR/web/jar/$USER_NAME" perl -e 'alarm shift; exec @ARGV' "${WEB_TIMEOUT:-120}" \
+    w3m -dump -cols 38 -o display_link_number=1 "$url" 2>/dev/null > "$f.all" </dev/null
+  n=$(grep -n '^References:' "$f.all" | tail -n 1 | cut -d: -f1)
+  if [ -n "$n" ]; then
+    head -n $((n - 1)) "$f.all" > "$f"
+    tail -n +$((n + 1)) "$f.all" > "$f.refs"
+  else
+    cp "$f.all" "$f"; : > "$f.refs"
+  fi
+  WT_TOTAL=$(awk 'END {print NR + 0}' "$f")
+}
+
+web_run_text() {
+  local url=$1 tmp pos=0 ans lk first stack=()
+  tmp=$(mktemp "$DIR/.web.XXXXXX")
+  web_text_fetch "$url" "$tmp"
+  while :; do
+    if [ "$pos" -eq 0 ]; then clear_screen; fi
+    sed -n "$((pos + 1)),$((pos + 20))p" "$tmp" | cut -c1-39 | while IFS= read -r line; do say "$line"; done
+    pos=$((pos + 20))
+    if [ "$pos" -ge "$WT_TOTAL" ]; then
+      ask "#=link G=go B=back Q=quit: "
+    else
+      ask "ENTER=more #=link G=go B=back Q=quit: "
+    fi
+    ans=$REPLY_LINE; first=$(lower "${ans%% *}")
+    case "$first" in
+      '') [ "$pos" -ge "$WT_TOTAL" ] && pos=0 ;;
+      q) break ;;
+      b) if [ "${#stack[@]}" -gt 0 ]; then
+           url=${stack[${#stack[@]}-1]}; unset "stack[${#stack[@]}-1]"
+           web_text_fetch "$url" "$tmp"; pos=0
+         else break; fi ;;
+      g) lk=${ans#* }; [ "$lk" = "$ans" ] && ask "Address: " && lk=$REPLY_LINE
+         lk=$(normalize_url "$lk")
+         if valid_url "$lk"; then stack+=("$url"); url=$lk; web_text_fetch "$url" "$tmp"; pos=0
+         else say "Not a valid address."; pause; pos=$((pos - 20)); fi ;;
+      *[!0-9]*) say "Unknown command."; pause; pos=$((pos - 20)) ;;
+      *) lk=$(awk -v n="$first" '$1 == "[" n "]" {print $2; exit}' "$tmp.refs")
+         if [ -n "$lk" ] && valid_url "$lk"; then
+           stack+=("$url"); url=$lk; web_text_fetch "$url" "$tmp"; pos=0
+         else say "No such link."; pause; pos=$((pos - 20)); fi ;;
+    esac
+    [ "$pos" -lt 0 ] && pos=0
+  done
+  rm -f "$tmp" "$tmp.all" "$tmp.refs"
+  clear_screen
+}
+
 web_run() {
   local url=$1 q
   if ! valid_url "$url"; then say "That is not a valid address."; pause; return; fi
   mkdir -p "$DIR/web/jar/$USER_NAME"
   log_event "WEB $USER_NAME $url"
+  if [ "$PETSCII" = 1 ]; then web_run_text "$url"; return; fi
   q=$(printf '%q' "$url")
 
   # Ask the client for character-at-a-time mode: WILL SGA, WILL ECHO, DO SGA
@@ -614,7 +668,11 @@ web_menu() {
     say " [S address] set your home   [S] reset home to the BBS default"
     say " [B] back"
     say ""
-    say " Inside w3m: arrow keys follow links, U enters a URL, B goes back, Q quits."
+    if [ "$PETSCII" = 1 ]; then
+      say " Pages are shown as text: type a link number to follow it."
+    else
+      say " Inside w3m: arrow keys follow links, U enters a URL, B goes back, Q quits."
+    fi
     ask "> "
     line=$REPLY_LINE
     first=${line%% *}
