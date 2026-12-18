@@ -384,11 +384,14 @@ sub run_keys {
 }
 
 # ---------------------------------------------------------------- petscii
-# PETSCII terminals show 0x41-0x5A as lowercase and 0xC1-0xDA as uppercase, the
-# reverse of ASCII. The BBS writes ASCII; this converts it. A NUL byte means the
+# The BBS writes ASCII; this converts it. In the upper/graphics charset (needed for
+# most PETSCII art) letters of either case are 0x41-0x5A, so text is all capitals.
+# In the mixed-case charset (PETSCII_CASE=mixed) 0x41-0x5A is lowercase and
+# 0xC1-0xDA is uppercase. A NUL byte means the
 # next byte is already PETSCII (.seq screens) and passes through untouched.
 sub run_petscii {
   my ($buf, $raw) = ('', 0);
+  my $mixed = (($ENV{PETSCII_CASE} || '') eq 'mixed');   # else upper/graphics charset
   while (1) {
     my $n = sysread(STDIN, my $in, 4096);
     last unless $n;
@@ -404,7 +407,7 @@ sub run_petscii {
       elsif ($b == 10)  { }                          # CR alone is a new line
       elsif ($b == 0x93) { $out .= $c }              # clear screen, from above
       elsif ($b == 8)   { $out .= "\x14" }          # backspace is DEL
-      elsif ($b >= 65 && $b <= 90)  { $out .= chr($b + 128) }
+      elsif ($b >= 65 && $b <= 90)  { $out .= $mixed ? chr($b + 128) : $c }
       elsif ($b >= 97 && $b <= 122) { $out .= chr($b - 32) }
       elsif ($b == 95)  { $out .= "\xa4" }          # underscore
       elsif ($b < 128)  { $out .= $c }

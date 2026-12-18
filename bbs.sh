@@ -133,6 +133,7 @@ COOLDOWN_MAX=45
 IDLE_TIMEOUT=900              # disconnect after this many idle seconds
 BASIC_MAX_STEPS=2000000       # sandbox: statements allowed per run
 BASIC_MAX_OUTPUT=200000       # sandbox: bytes of output allowed per run
+PETSCII_CASE=upper            # upper = capitals only, matches PETSCII art; mixed = lower+upper charset
 FILES_ENABLED=1               # 0 turns file sharing off completely
 UPLOADS_DIR="uploads"         # relative to the BBS folder, or an absolute path
 MAX_UPLOAD_KB=512             # largest file a user may share, in kilobytes
@@ -814,6 +815,8 @@ case "${1:-start}" in
     if [ -f "$DIR/login-screen.seq" ] || [ -f "$DIR/welcome.seq" ] || [ -f "$DIR/goodbye.seq" ]; then
       exec 4>&1
       export PETSCII=1
+      PETSCII_CASE=$( . "$DIR/config.env" 2>/dev/null; echo "${PETSCII_CASE:-upper}" )
+      export PETSCII_CASE
       "$BASH" "$DIR/bbs.sh" session-petscii | BBS_DIR="$DIR" perl "$DIR/xfer.pl" petscii
     else
       session_main
